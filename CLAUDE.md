@@ -15,12 +15,16 @@ current pipeline and output formats.
 ## Where the important stuff lives
 
 - **`index.html`** — the whole UI shell. Two visual states, gated by `body.has-file`: landing (dropzone + samples + feature cards + About dialog) vs loaded (split-view canvas + HUD panels).
-- **`src/main.js`** — orchestration. Reads options, calls the pipeline, renders reports and font-face rows.
-- **`src/lib/parseSvg.js`** — regex-based font-family extraction. Also detects and strips deprecated `<font>` blocks.
+- **`src/main.js`** — app shell, session lifecycle, file/sample/paste ingestion, and pipeline wiring.
+- **`src/lib/pipeline.js`** — DOM-free orchestration over parsing, CDN/local/upload resolution, subsetting, embedding, and SVGO.
+- **`src/lib/parseSvg.js`** — quote/entity-aware font-family and CSS face extraction, embedded `@font-face` inventory, and deprecated `<font>` stripping.
 - **`src/lib/fetchFont.js`** — Fontsource-via-jsDelivr resolver. Parses family names (including PSMT/MT/PS PostScript suffixes) into base + weight + style, then fetches the WOFF2.
-- **`src/lib/subsetFont.js`** — fontkit-based glyph subsetting (lazy-imported so it doesn't bloat first paint).
-- **`src/lib/embedFonts.js`** — the actual `@font-face` block insertion.
+- **`src/lib/localFonts.js`** — Local Font Access API querying and `.postscriptName`-first matching.
+- **`src/lib/fontUtils.js`** & **`src/lib/base64.js`** — canonical weight/style normalizers, font magic-byte validation, `faceKey`, and base64/UTF-8 helpers.
+- **`src/lib/subsetFont.js`** — lazy-imported fontkit glyph subsetting with standalone SFNT (`cmap`/`name`/`OS/2`/`post`) repacking and verification.
+- **`src/lib/embedFonts.js`** — `@font-face` block insertion preserving XML comments, CDATA, and `@import` order.
 - **`src/lib/optimize.js`** — SVGO pass with `inlineStyles` and `minifyStyles` **disabled** (they mangle embedded fonts).
+- **`src/ui/viewport.js`** & **`src/ui/uploadPanel.js`** — isolated Blob `<img>` before/after preview pan/zoom/split controller, clamped HUDs, and per-face upload UI.
 - **`src/style.css`** — all CSS. Uses tokens on `:root`; dark mode flips them under `prefers-color-scheme: dark`.
 
 ## Rules to follow

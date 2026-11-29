@@ -23,20 +23,24 @@ For the complete upload-to-download path, options, and adoption limits, see
    cascade or external-stylesheet resolver.
 2. **Strip.** Removes deprecated SVG `<font>` blocks when **Strip `<font>`** is
    enabled. They are separate from modern `@font-face` rules.
-3. **Resolve.** Infers weight and italic style from family-name suffixes and
-   requests a static-weight Latin WOFF2 from Fontsource via jsDelivr, trying
-   Latin Extended if the first request fails. It validates WOFF2 magic bytes
-   before embedding. A family name without a weight suffix defaults to 400;
-   separate CSS weight declarations do not drive the CDN request.
-4. **Fill missing faces.** For families not resolved by the CDN, tries the Local
-   Font Access API if available and permitted. Matching uses PostScript and
-   family names, then prefers matching weight/style. The UI also offers font
-   file uploads for those faces. Review the selected face: local matching can
-   fall back to another weight/style. Font embedding rights remain your responsibility.
-5. **Subset.** With **Subset glyphs** enabled, fontkit keeps characters found
-   in `text`, `tspan`, `textPath`, `title`, and `desc`, plus Basic Latin
-   (U+0020–U+007E). It emits a TrueType/sfnt subset and uses it only if smaller;
-   failures retain the original font. It cannot add glyphs absent from the input font.
+3. **Resolve.** Combines explicit CSS/attribute `font-weight` and `font-style`
+   declarations with family-name suffixes and requests a static-weight Latin
+   WOFF2 from Fontsource via jsDelivr, trying Latin Extended if the first
+   request fails. It validates WOFF2 magic bytes before embedding. A bare family
+   name with no declared weight defaults to 400.
+4. **Fill missing faces.** For faces not resolved by the CDN, tries the Local
+   Font Access API when permitted. Matching prefers exact PostScript names
+   first and family names second, then selects matching weight and style. The UI
+   also offers font file uploads for missing or local faces; TrueType
+   Collections (`.ttc`) must be split or converted to `.woff2`/`.ttf` before
+   uploading. Font embedding rights remain your responsibility.
+5. **Subset.** With **Subset glyphs** enabled, fontkit compacts uncompressed
+   TrueType fonts to characters found in `text`, `tspan`, `textPath`, `title`,
+   and `desc`, plus Basic Latin (U+0020–U+007E), rebuilds standalone web
+   OpenType tables (`cmap`, `name`, `OS/2`, `post`), and verifies glyph mappings
+   before keeping the smaller font. WOFF2, CFF/OTF, variable fonts, and invalid
+   outputs retain the original font. It cannot add glyphs absent from the input
+   font.
 6. **Embed.** Prepends `@font-face` rules with base64 `data:` URIs to an existing
    `<style>` block, or creates one. The MIME type and CSS format reflect the
    font data: output is not always WOFF2.

@@ -52,15 +52,19 @@ installed/uploaded-font fallback. Select a sample to process it automatically.
 - Automatic lookup requests Fontsource's Latin WOFF2 file, trying Latin Extended
   only if that request fails. It does not select a character subset by the SVG's
   language. For other scripts, supply a font with the required glyphs.
-- CDN weight/style inference uses family-name suffixes (`Roboto-Bold`,
-  `Roboto-Bold-Italic`). A bare `Roboto` resolves to weight 400 even if the SVG
-  separately declares `font-weight="700"`; check the report and appearance.
+- CDN weight/style lookup combines explicit CSS/attribute `font-weight` and
+  `font-style` declarations with family-name suffixes (`Roboto-Bold`,
+  `Roboto-Bold-Italic`, `OpenSans-SemiBold`). When a bare family name has no
+  declared weight, it defaults to 400; check the report and appearance.
 - Installed-font detection requires browser support for the Local Font Access
   API and permission. Manual upload is the fallback when detection is unavailable,
-  blocked, or finds no match.
-- Subsetting keeps the used characters plus Basic Latin and may produce TrueType
-  data rather than WOFF2. It retains the original font if subsetting fails or
-  increases size. Disable **Subset glyphs** if you need more characters for later edits.
+  blocked, or finds no match; TrueType Collections (`.ttc`) cannot be embedded
+  directly.
+- Subsetting compacts uncompressed TrueType fonts using the characters in the
+  SVG plus Basic Latin, and validates the generated `cmap` and OpenType tables
+  before keeping it. WOFF2, CFF/OTF, and variable fonts retain the original
+  binary untouched. Disable **Subset glyphs** if you need more characters for
+  later edits.
 - Embedded fonts preserve `<text>` nodes; accessibility still depends on the
   SVG markup and how it is embedded. Email clients and other viewers may strip
   SVGs, styles, or embedded fonts. Check the destination's support.
