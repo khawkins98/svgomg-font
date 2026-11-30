@@ -86,6 +86,16 @@ describe('extractFontFamilies', () => {
     expect(extractFontFamilies(svg)).toEqual(['Inter']);
     expect(extractEmbeddedFontFaces(svg)).toEqual(new Set(['EmbeddedFace|400|normal']));
   });
+
+  it('keeps quoted /* ... */ intact and parses unquoted escaped commas like Foo\\,Bar', () => {
+    const svg = `<svg>
+      <style>
+        /* .drop { font-family: Dropped; } */
+        .keep { font-family: "Foo /* keep */", Foo\\,Bar, sans-serif; }
+      </style>
+    </svg>`;
+    expect(extractFontFamilies(svg)).toEqual(['Foo /* keep */', 'Foo,Bar']);
+  });
 });
 
 describe('extractFontFaces', () => {
@@ -213,6 +223,85 @@ describe('extractFontFaces', () => {
     expect(faces).toContainEqual({ family: 'KeepTag', weight: 400, style: 'normal' });
     expect(faces.some((f) => f.family === 'LegacyFace')).toBe(false);
   });
+
+  it('resolves child <a> inside <text> without emitting a phantom 400 on <text>', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <text font-family="F"><a font-family="F" font-weight="700">X</a></text>
+    </svg>`;
+    expect(extractFontFaces(svg)).toEqual([{ family: 'F', weight: 700, style: 'normal' }]);
+  });
+
+  it('preserves both base and @media print faces while letting inline styles beat normal conditional rules', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <style>
+        text { font-family: F; font-weight: 400; }
+        @media print { text { font-weight: 700; } }
+      </style>
+      <text>Hi</text>
+    </svg>`;
+    const faces = extractFontFaces(svg);
+    expect(faces).toContainEqual({ family: 'F', weight: 400, style: 'normal' });
+    expect(faces).toContainEqual({ family: 'F', weight: 700, style: 'normal' });
+    expect(faces).toHaveLength(2);
+
+    const inlineWins = `<svg xmlns="http://www.w3.org/2000/svg">
+      <style>
+        text { font-family: F; font-weight: 400; }
+        @media print { text { font-weight: 700; } }
+      </style>
+      <text style="font-weight: 500">Hi</text>
+    </svg>`;
+    expect(extractFontFaces(inlineWins)).toEqual([{ family: 'F', weight: 500, style: 'normal' }]);
+
+    const mediaAttrSvg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <style>text { font-family: F; font-weight: 400; }</style>
+      <style media="screen">text { font-weight: 600; }</style>
+      <text>Hi</text>
+    </svg>`;
+    const mediaFaces = extractFontFaces(mediaAttrSvg);
+    expect(mediaFaces).toContainEqual({ family: 'F', weight: 400, style: 'normal' });
+    expect(mediaFaces).toContainEqual({ family: 'F', weight: 600, style: 'normal' });
+  });
+
+  it('enforces !important cascade priority over later normal rules and normal inline styles', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <style>
+        text { font-family: F; font-weight: 700 !important; }
+        .x { font-weight: 400; }
+      </style>
+      <text class="x" style="font-weight: 400">Hi</text>
+    </svg>`;
+    expect(extractFontFaces(svg)).toEqual([{ family: 'F', weight: 700, style: 'normal' }]);
+
+    const inlineImportant = `<svg xmlns="http://www.w3.org/2000/svg">
+      <style>text { font-family: F; font-weight: 700 !important; }</style>
+      <text style="font-weight: 300 !important">Hi</text>
+    </svg>`;
+    expect(extractFontFaces(inlineImportant)).toEqual([{ family: 'F', weight: 300, style: 'normal' }]);
+  });
+
+  it('propagates @media on ancestor <g> and keeps @layer unconditional', () => {
+    const ancestorMediaSvg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <style>
+        text { font-family: F; }
+        @media print { .wrap { font-weight: 700; } }
+      </style>
+      <g class="wrap"><text>Hi</text></g>
+    </svg>`;
+    const faces = extractFontFaces(ancestorMediaSvg);
+    expect(faces).toContainEqual({ family: 'F', weight: 400, style: 'normal' });
+    expect(faces).toContainEqual({ family: 'F', weight: 700, style: 'normal' });
+    expect(faces).toHaveLength(2);
+
+    const layerSvg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <style>
+        text { font-family: F; font-weight: 400; }
+        @layer overrides { text { font-weight: 700; } }
+      </style>
+      <text>Hi</text>
+    </svg>`;
+    expect(extractFontFaces(layerSvg)).toEqual([{ family: 'F', weight: 700, style: 'normal' }]);
+  });
 });
 
 describe('deprecated <font> block handling', () => {
@@ -280,6 +369,17 @@ describe('scanCssTopLevel', () => {
     });
     expect(block.slice).toBe(`.nested{color:red}`);
     expect(block.stopChar).toBe('}');
+
+    const unquotedEscape = scanCssTopLevel(`Foo\\,Bar, Baz`, { splitChar: ',' });
+    expect(unquotedEscape.chunks).toEqual([`Foo\\,Bar`, ` Baz`]);
+
+    const withComments = scanCssTopLevel(`@import /*;*/ url("a;b"); .x{}`, {
+      stopChars: ';',
+      trackParens: true,
+      skipComments: true,
+    });
+    expect(withComments.slice).toBe(`@import /*;*/ url("a;b")`);
+    expect(withComments.stopChar).toBe(';');
   });
 });
 
@@ -316,6 +416,25 @@ describe('extractSvgDimensions', () => {
     const doc = parseXmlDocSafe(`<svg xmlns="http://www.w3.org/2000/svg" width="150" height="90"/>`);
     expect(extractSvgDimensions('', doc)).toEqual({ width: 150, height: 90 });
   });
+
+  it('converts absolute CSS length units and rejects malformed lengths or viewBox numbers', () => {
+    expect(extractSvgDimensions(`<svg width="2in" height="96px"></svg>`)).toEqual({
+      width: 192,
+      height: 96,
+    });
+    expect(extractSvgDimensions(`<svg width="10px extra" height="96px"></svg>`)).toEqual({
+      width: null,
+      height: null,
+    });
+    expect(extractSvgDimensions(`<svg viewBox="bad 0 100 50"></svg>`)).toEqual({
+      width: null,
+      height: null,
+    });
+    const doc = parseXmlDocSafe(
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="bad 0 100 50" width="2in" height="96px"/>`,
+    );
+    expect(extractSvgDimensions('', doc)).toEqual({ width: 192, height: 96 });
+  });
 });
 
 describe('extractUsedCodepointsFromDoc', () => {
@@ -332,6 +451,21 @@ describe('extractUsedCodepointsFromDoc', () => {
     const withVariants = extractUsedCodepointsFromDoc(doc, true);
     expect(withVariants.has('é'.codePointAt(0))).toBe(true);
     expect(withVariants.has('É'.codePointAt(0))).toBe(true);
+  });
+
+  it('computes locale-aware whole-run case variants for Turkish and Greek and skips <font>', () => {
+    const trDoc = parseXmlDocSafe(
+      `<svg xmlns="http://www.w3.org/2000/svg" xml:lang="tr"><text>i</text><font><text>İ</text></font></svg>`,
+    );
+    const trCps = extractUsedCodepointsFromDoc(trDoc, true);
+    expect(trCps.has(0x0130)).toBe(true); // Turkish dotted capital İ
+
+    const elDoc = parseXmlDocSafe(`<svg xmlns="http://www.w3.org/2000/svg"><text>ΟΣ</text></svg>`);
+    const elCps = extractUsedCodepointsFromDoc(elDoc, true);
+    expect(elCps.has(0x03c2)).toBe(true); // Greek final sigma ς
+
+    const badLangDoc = parseXmlDocSafe(`<svg xmlns="http://www.w3.org/2000/svg" xml:lang="bad!!"><text>é</text></svg>`);
+    expect(extractUsedCodepointsFromDoc(badLangDoc, true).has('É'.codePointAt(0))).toBe(true);
   });
 });
 

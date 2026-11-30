@@ -100,10 +100,7 @@ function buildTimeoutSignal(callerSignal, timeoutMs) {
 }
 
 function classifyFetchError(err, signal) {
-  if (err?.name === 'AbortError' && signal?.aborted) {
-    return { status: 'aborted' };
-  }
-  return { status: 'error', error: toError(err) };
+  return signal?.aborted ? { status: 'aborted' } : { status: 'error', error: toError(err) };
 }
 
 /**

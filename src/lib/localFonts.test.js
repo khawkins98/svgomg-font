@@ -73,6 +73,37 @@ describe('queryAndMatchLocalFonts', () => {
     expect(queryLocalFonts).not.toHaveBeenCalled();
   });
 
+  it('skips querying and returns prompt when allowPrompt is false without permissions.query', async () => {
+    const queryLocalFonts = vi.fn();
+    const res = await queryAndMatchLocalFonts([{ family: 'Optima', weight: 400, style: 'normal' }], {
+      allowPrompt: false,
+      queryLocalFonts,
+      permissions: null,
+    });
+    expect(res.status).toBe('prompt');
+    expect(res.resolved.size).toBe(0);
+    expect(queryLocalFonts).not.toHaveBeenCalled();
+  });
+
+  it('returns error instead of notfound on non-TTC blob read failures', async () => {
+    const queryLocalFonts = vi.fn().mockResolvedValue([
+      {
+        postscriptName: 'Optima-Regular',
+        family: 'Optima',
+        style: 'Regular',
+        fullName: 'Optima Regular',
+        blob: vi.fn().mockRejectedValue(new Error('disk read failed')),
+      },
+    ]);
+    const res = await queryAndMatchLocalFonts([{ family: 'Optima', weight: 400, style: 'normal' }], {
+      allowPrompt: true,
+      queryLocalFonts,
+    });
+    expect(res.status).toBe('error');
+    expect(res.ttcRejected).toBe(false);
+    expect(res.resolved.size).toBe(0);
+  });
+
   it('classifies NotAllowedError as denied and SecurityError as prompt', async () => {
     const notAllowed = new DOMException('Blocked', 'NotAllowedError');
     const r1 = await queryAndMatchLocalFonts([{ family: 'Optima', weight: 400, style: 'normal' }], {

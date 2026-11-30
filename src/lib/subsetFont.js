@@ -280,6 +280,43 @@ function packSfnt(tableMap) {
 }
 
 const REQUIRED_WEB_TABLES = ['cmap', 'head', 'hhea', 'hmtx', 'maxp', 'name', 'OS/2', 'post', 'glyf', 'loca'];
+const UNSUPPORTED_SUBSET_TABLES = [
+  'CFF ',
+  'CFF2',
+  'fvar',
+  'COLR',
+  'CPAL',
+  'SVG ',
+  'CBDT',
+  'CBLC',
+  'sbix',
+  'vhea',
+  'vmtx',
+];
+
+function needsComplexShaping(codepoints) {
+  for (const cp of codepoints) {
+    if (
+      cp === 0x200c ||
+      cp === 0x200d ||
+      (cp >= 0x0300 && cp <= 0x036f) ||
+      (cp >= 0x1ab0 && cp <= 0x1aff) ||
+      (cp >= 0x1dc0 && cp <= 0x1dff) ||
+      (cp >= 0x20d0 && cp <= 0x20ff) ||
+      (cp >= 0xfe00 && cp <= 0xfe0f) ||
+      (cp >= 0xfe20 && cp <= 0xfe2f) ||
+      (cp >= 0xe0100 && cp <= 0xe01ef) ||
+      (cp >= 0x0590 && cp <= 0x109f) ||
+      (cp >= 0x1100 && cp <= 0x11ff) ||
+      (cp >= 0x1700 && cp <= 0x18af) ||
+      (cp >= 0x1900 && cp <= 0x1a9f) ||
+      (cp >= 0xfb1d && cp <= 0xfeff)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function validateSubsetFont(fontkitCreate, bytes, cpToGid) {
   const verified = fontkitCreate(bytes);
@@ -298,80 +335,73 @@ function validateSubsetFont(fontkitCreate, bytes, cpToGid) {
 
 const subsetCache = new WeakMap();
 
-async function runSubset(fontObj, codepoints) {
-  try {
-    const fontBuffer = base64ToBytes(fontObj.base64);
-    if (!isUncompressedTtf(fontBuffer)) {
-      // fontkit's TTFSubset cannot encode WOFF2 (transformed glyf/loca),
-      // and CFFSubset writes raw CFF rather than SFNT. Keep original safely.
-      return fontObj;
-    }
-
-    const { create: fontkitCreate } = await import('fontkit');
-    const font = fontkitCreate(fontBuffer);
-
-    if (
-      !font?.createSubset ||
-      font.directory?.tables?.['CFF '] ||
-      font.directory?.tables?.['CFF2'] ||
-      font.directory?.tables?.fvar ||
-      !font.directory?.tables?.glyf ||
-      !font.directory?.tables?.loca
-    ) {
-      return fontObj;
-    }
-
-    const origTables = readSfntTables(fontBuffer);
-    const origName = origTables.get('name');
-    const origOs2 = origTables.get('OS/2');
-    if (!origName || !origOs2) return fontObj;
-
-    const subset = font.createSubset();
-    const cpToGid = new Map();
-    for (const cp of codepoints) {
-      if (font.hasGlyphForCodePoint(cp)) {
-        const glyph = font.glyphForCodePoint(cp);
-        if (glyph && glyph.id > 0) {
-          const newGid = subset.includeGlyph(glyph);
-          cpToGid.set(cp, newGid);
-        }
-      }
-    }
-    if (cpToGid.size === 0) return fontObj;
-
-    const pdfSubsetBytes = new Uint8Array(subset.encode());
-    const subsetTables = readSfntTables(pdfSubsetBytes);
-
-    const cmapTable = buildCmapTable(cpToGid);
-    if (!cmapTable) return fontObj;
-
-    subsetTables.set('cmap', cmapTable);
-    subsetTables.set('name', origName);
-    subsetTables.set('OS/2', patchOs2CharRange(origOs2, cpToGid));
-    subsetTables.set('post', buildPostV3Table(origTables.get('post')));
-    const origGasp = origTables.get('gasp');
-    if (origGasp) subsetTables.set('gasp', origGasp);
-
-    const droppedLayoutTables =
-      origTables.has('GPOS') || origTables.has('GSUB') || origTables.has('kern');
-
-    const repacked = packSfnt(subsetTables);
-    if (repacked.length >= fontObj.bytes) return fontObj;
-    if (!validateSubsetFont(fontkitCreate, repacked, cpToGid)) return fontObj;
-
-    return {
-      ...fontObj,
-      base64: bytesToBase64(repacked),
-      bytes: repacked.length,
-      mimeType: 'font/truetype',
-      cssFormat: 'truetype',
-      originalBytes: fontObj.bytes,
-      droppedLayoutTables,
-    };
-  } catch (e) {
-    console.warn('[svgomg-font] subsetting failed, using full font:', e.message);
+function repackSubsetTtf(fontObj, fontBuffer, codepoints, fontkitCreate) {
+  const font = fontkitCreate(fontBuffer);
+  const tables = font?.directory?.tables;
+  if (
+    !font?.createSubset ||
+    !tables?.glyf ||
+    !tables?.loca ||
+    UNSUPPORTED_SUBSET_TABLES.some((tag) => Boolean(tables[tag]))
+  ) {
     return fontObj;
   }
+
+  const origTables = readSfntTables(fontBuffer);
+  if (
+    (origTables.has('GSUB') || origTables.has('morx') || origTables.has('mort')) &&
+    needsComplexShaping(codepoints)
+  ) {
+    return fontObj;
+  }
+
+  const origName = origTables.get('name');
+  const origOs2 = origTables.get('OS/2');
+  if (!origName || !origOs2) return fontObj;
+
+  const subset = font.createSubset();
+  const cpToGid = new Map();
+  for (const cp of codepoints) {
+    if (font.hasGlyphForCodePoint(cp)) {
+      const glyph = font.glyphForCodePoint(cp);
+      if (glyph && glyph.id > 0) {
+        const newGid = subset.includeGlyph(glyph);
+        cpToGid.set(cp, newGid);
+      }
+    }
+  }
+  if (cpToGid.size === 0) return fontObj;
+
+  const pdfSubsetBytes = new Uint8Array(subset.encode());
+  const subsetTables = readSfntTables(pdfSubsetBytes);
+
+  const cmapTable = buildCmapTable(cpToGid);
+  if (!cmapTable) return fontObj;
+
+  subsetTables.set('cmap', cmapTable);
+  subsetTables.set('name', origName);
+  subsetTables.set('OS/2', patchOs2CharRange(origOs2, cpToGid));
+  subsetTables.set('post', buildPostV3Table(origTables.get('post')));
+  const origGasp = origTables.get('gasp');
+  if (origGasp) subsetTables.set('gasp', origGasp);
+
+  const droppedLayoutTables =
+    origTables.has('GPOS') || origTables.has('GSUB') || origTables.has('kern');
+
+  const repacked = packSfnt(subsetTables);
+  const origBytes = fontObj.bytes ?? fontBuffer.length;
+  if (repacked.length >= origBytes) return fontObj;
+  if (!validateSubsetFont(fontkitCreate, repacked, cpToGid)) return fontObj;
+
+  return {
+    ...fontObj,
+    base64: bytesToBase64(repacked),
+    bytes: repacked.length,
+    mimeType: 'font/truetype',
+    cssFormat: 'truetype',
+    originalBytes: origBytes,
+    droppedLayoutTables,
+  };
 }
 
 /**
@@ -379,9 +409,10 @@ async function runSubset(fontObj, codepoints) {
  *
  * Returns a *new* fontObj with updated `base64`, `bytes`, `mimeType`,
  * `cssFormat`, and `droppedLayoutTables`. If subsetting is inapplicable
- * (WOFF2/OTF/CFF/variable), fails, increases size, or fails standalone OpenType
- * validation, returns the original `fontObj` unchanged. Results are cached per
- * `(fontObj, codepoints)` reference in a WeakMap.
+ * (WOFF2/OTF/CFF/variable/color/vertical/complex-shaping), fails, increases
+ * size, or fails standalone OpenType validation, returns the original `fontObj`
+ * unchanged. Results are cached per `(fontObj, base64, sorted codepoints)` in
+ * a WeakMap.
  *
  * @param {object} fontObj
  * @param {Set<number> | null} codepoints
@@ -390,19 +421,38 @@ async function runSubset(fontObj, codepoints) {
 export function subsetFontIfPossible(fontObj, codepoints) {
   if (
     !fontObj ||
-    !codepoints ||
-    codepoints.size === 0 ||
+    typeof fontObj.base64 !== 'string' ||
+    !fontObj.base64 ||
+    !codepoints?.size ||
     (fontObj.cssFormat && fontObj.cssFormat !== 'truetype')
   ) {
     return Promise.resolve(fontObj);
   }
 
+  const sortedCodepoints = [...codepoints].sort((a, b) => a - b);
+  const cpKey = sortedCodepoints.join(',');
+  const base64 = fontObj.base64;
   const cached = subsetCache.get(fontObj);
-  if (cached?.codepoints === codepoints) {
+  if (cached && cached.base64 === base64 && cached.cpKey === cpKey) {
     return cached.promise;
   }
 
-  const promise = runSubset(fontObj, codepoints);
-  subsetCache.set(fontObj, { codepoints, promise });
+  const promise = (async () => {
+    try {
+      const fontBuffer = base64ToBytes(base64);
+      if (!isUncompressedTtf(fontBuffer)) {
+        // fontkit's TTFSubset cannot encode WOFF2 (transformed glyf/loca),
+        // and CFFSubset writes raw CFF rather than SFNT. Keep original safely.
+        return fontObj;
+      }
+      const { create: fontkitCreate } = await import('fontkit');
+      return repackSubsetTtf(fontObj, fontBuffer, sortedCodepoints, fontkitCreate);
+    } catch (e) {
+      console.warn('[svgomg-font] subsetting failed, using full font:', e.message);
+      return fontObj;
+    }
+  })();
+
+  subsetCache.set(fontObj, { base64, cpKey, promise });
   return promise;
 }

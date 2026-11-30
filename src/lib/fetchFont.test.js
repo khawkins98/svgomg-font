@@ -201,6 +201,16 @@ describe('fetchFontAsBase64 & resolveFontsourceFace', () => {
     });
     expect(fetch).toHaveBeenCalledTimes(1);
 
+    const customAc = new AbortController();
+    fetch.mockImplementationOnce(async () => {
+      const reason = new Error('custom');
+      customAc.abort(reason);
+      throw reason;
+    });
+    expect(await resolveFontsourceFace('Roboto', { signal: customAc.signal })).toEqual({
+      status: 'aborted',
+    });
+
     const activeAc = new AbortController();
     fetch.mockRejectedValue(new DOMException('Timed out', 'TimeoutError'));
     const timeoutRes = await resolveFontsourceFace('Roboto', { signal: activeAc.signal });

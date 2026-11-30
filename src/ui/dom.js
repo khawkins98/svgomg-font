@@ -1,4 +1,23 @@
 /**
+ * Query a single DOM element within `root` (defaults to `document`).
+ *
+ * @param {string} sel
+ * @param {ParentNode} [root=document]
+ * @returns {Element | null}
+ */
+export const $ = (sel, root = document) => root.querySelector(sel);
+
+/**
+ * Clone a `<template>` element's content by ID, returning `null` if absent.
+ *
+ * @param {string} id
+ * @returns {DocumentFragment | null}
+ */
+export function cloneTemplate(id) {
+  return document.getElementById(id)?.content?.cloneNode(true) ?? null;
+}
+
+/**
  * Create a DOM element with attributes/properties and text or Element children.
  *
  * @param {string} tag

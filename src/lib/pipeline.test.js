@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { bytesToBase64 } from './base64.js';
 import { faceKey } from './fontUtils.js';
-import { runPipeline } from './pipeline.js';
+import { runPipeline, finalizeSvgo } from './pipeline.js';
 
 const SAMPLES_DIR = join(process.cwd(), 'public', 'samples');
 const WOFF2_STUB = bytesToBase64(new Uint8Array([0x77, 0x4f, 0x46, 0x32, 1, 2, 3, 4]));
@@ -269,5 +269,108 @@ describe('runPipeline across bundled samples', () => {
     expect(res.outputBytes).toBe(new TextEncoder().encode(res.svg).byteLength);
     expect(res.outputBytes).toBeLessThan(res.preSvgoBytes);
     expect(res.preSvgoLines.length).toBeLessThan(res.lines.length);
+    expect(res.svgoOk).toBe(true);
+  });
+
+  it('is idempotent on PostScript alias and oblique faces using real resolveFontsourceFace', async () => {
+    const woff2Bytes = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 1, 2, 3, 4]);
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => woff2Bytes.buffer.slice(0),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg">
+        <text font-family="Inter-Bold">Hi</text>
+        <text font-family="Inter" font-style="oblique">Hi</text>
+      </svg>`;
+      const opts = { embed: true, svgo: false, strip: false, subset: false };
+
+      const first = await runPipeline(svg, opts);
+      expect(first.embeddedCount).toBe(2);
+      expect((first.svg.match(/@font-face/g) ?? []).length).toBe(2);
+
+      fetchMock.mockClear();
+      const second = await runPipeline(first.svg, opts);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(second.alreadyEmbeddedCount).toBe(2);
+      expect(second.embeddedCount).toBe(0);
+      expect((second.svg.match(/@font-face/g) ?? []).length).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('recognizes legacy embedded PostScript alias exports with inferred weight on reprocess', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <style>@font-face{font-family:'Inter-Bold';font-weight:700;src:url(data:font/woff2;base64,${WOFF2_STUB}) format('woff2');}</style>
+      <text font-family="Inter-Bold">Hi</text>
+    </svg>`;
+    const resolveCdnFace = vi.fn();
+    const res = await runPipeline(
+      svg,
+      { embed: true, svgo: false, strip: false, subset: false },
+      { resolveCdnFace },
+    );
+
+    expect(resolveCdnFace).not.toHaveBeenCalled();
+    expect(res.alreadyEmbeddedCount).toBe(1);
+    expect(res.embeddedCount).toBe(0);
+    expect(res.anyMissing).toBe(false);
+  });
+
+  it('rejects with AbortError when resolver returns status: aborted instead of reporting missing font', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><text font-family="Inter">Hi</text></svg>`;
+    const fontCache = new Map();
+    const resolveLocalFonts = vi.fn();
+
+    await expect(
+      runPipeline(
+        svg,
+        { embed: true, svgo: false, strip: false, subset: false },
+        {
+          fontCache,
+          resolveCdnFace: async () => ({ status: 'aborted' }),
+          resolveLocalFonts,
+        },
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(resolveLocalFonts).not.toHaveBeenCalled();
+    expect(fontCache.size).toBe(0);
+  });
+
+  it('finalizeSvgo handles disabled, success, and non-abort error fallback', async () => {
+    const base = {
+      svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>Hi</text></svg>',
+      outputBytes: 63,
+      lines: ['Embedded 1 face'],
+    };
+
+    const disabled = await finalizeSvgo(base, { svgo: false });
+    expect(disabled.svgoOk).toBe(false);
+    expect(disabled.svg).toBe(base.svg);
+    expect(disabled.lines).toEqual(base.lines);
+
+    const ok = await finalizeSvgo(base, {
+      svgo: true,
+      optimizeSvg: async (s) => s.replace('>Hi<', '>H<'),
+    });
+    expect(ok.svgoOk).toBe(true);
+    expect(ok.svg).toContain('>H<');
+    expect(ok.outputBytes).toBe(new TextEncoder().encode(ok.svg).byteLength);
+    expect(ok.lines.at(-1)).toMatch(/^SVGO: 63 → \d+ bytes\.$/);
+
+    const failed = await finalizeSvgo(base, {
+      svgo: true,
+      optimizeSvg: async () => {
+        throw new Error('svgo boom');
+      },
+    });
+    expect(failed.svgoOk).toBe(false);
+    expect(failed.svg).toBe(base.svg);
+    expect(failed.outputBytes).toBe(63);
+    expect(failed.lines.at(-1)).toBe('SVGO failed: svgo boom');
   });
 });

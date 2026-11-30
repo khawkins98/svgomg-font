@@ -1,21 +1,31 @@
 import { describe, it, expect } from 'vitest';
 import { create as fontkitCreate } from 'fontkit';
-import { bytesToBase64 } from './base64.js';
+import { base64ToBytes, bytesToBase64 } from './base64.js';
 import { extractUsedCodepoints, subsetFontIfPossible } from './subsetFont.js';
 
 const BASIC_LATIN_COUNT = 0x7e - 0x20 + 1;
 
 /**
  * Build a minimal, spec-valid uncompressed TrueType (.ttf) font in memory with
- * Basic Latin (`0x20..0x7E`), `'é'` (`0x00E9`), plus `extraGlyphCount` extra
- * mapped glyphs so subsetting measurably shrinks the binary.
+ * Basic Latin (`0x20..0x7E`), `'é'` (`0x00E9`), `extraGlyphCount` extra mapped
+ * glyphs, optional `extraRanges`, and optional `extraTables` so subsetting and
+ * eligibility guards can be exercised directly.
  */
-function buildTestTtf(extraGlyphCount = 300, extraTables = []) {
-  const cpMap = [];
+function buildTestTtf({ extraGlyphCount = 300, extraTables = [], extraRanges = [] } = {}) {
+  const ranges = [
+    [0x20, 0x7e],
+    [0x00e9, 0x00e9],
+    ...(extraGlyphCount > 0 ? [[0x0100, 0x0100 + extraGlyphCount - 1]] : []),
+    ...extraRanges,
+  ].sort((a, b) => a[0] - b[0]);
+
   let gid = 1;
-  for (let cp = 0x20; cp <= 0x7e; cp++) cpMap.push([cp, gid++]);
-  cpMap.push([0x00e9, gid++]);
-  for (let i = 0; i < extraGlyphCount; i++) cpMap.push([0x0100 + i, gid++]);
+  const segs = [];
+  for (const [start, end] of ranges) {
+    segs.push({ start, end, delta: (gid - start) & 0xffff });
+    gid += end - start + 1;
+  }
+  segs.push({ start: 0xffff, end: 0xffff, delta: 1 });
   const numGlyphs = gid;
 
   // Simple 1-contour 4-point glyph (~30 bytes each)
@@ -28,17 +38,15 @@ function buildTestTtf(extraGlyphCount = 300, extraTables = []) {
   gv.setInt16(8, 700, false); // yMax
   gv.setUint16(10, 3, false); // endPtsOfContours[0] = 3
   gv.setUint16(12, 0, false); // instructionLength = 0
-  // 4 on-curve points using 1-byte positive deltas (flag 0x01 | 0x02 | 0x04 | 0x10? -> 0x07)
+  // 4 on-curve points using 1-byte positive deltas
   oneGlyph[14] = 0x07;
   oneGlyph[15] = 0x07;
   oneGlyph[16] = 0x07;
   oneGlyph[17] = 0x07;
-  // x deltas (4 bytes)
   oneGlyph[18] = 50;
   oneGlyph[19] = 200;
   oneGlyph[20] = 0;
   oneGlyph[21] = 0;
-  // y deltas (4 bytes)
   oneGlyph[22] = 0;
   oneGlyph[23] = 0;
   oneGlyph[24] = 200;
@@ -95,8 +103,8 @@ function buildTestTtf(extraGlyphCount = 300, extraTables = []) {
   ov.setInt16(2, 500, false);
   ov.setUint16(4, 400, false);
   ov.setUint16(6, 5, false);
-  ov.setUint16(64, 0x20, false);
-  ov.setUint16(66, 0x0100 + extraGlyphCount - 1, false);
+  ov.setUint16(64, ranges[0][0], false);
+  ov.setUint16(66, ranges[ranges.length - 1][1], false);
 
   const nameStr = 'TestFont';
   const nameBytes = new Uint8Array(nameStr.length * 2);
@@ -118,14 +126,13 @@ function buildTestTtf(extraGlyphCount = 300, extraTables = []) {
   const post = new Uint8Array(32);
   new DataView(post.buffer).setUint32(0, 0x00030000, false);
 
-  // Build Format 4 cmap for our 3 contiguous runs + sentinel
-  const segs = [
-    { start: 0x20, end: 0x7e, delta: (1 - 0x20) & 0xffff },
-    { start: 0x00e9, end: 0x00e9, delta: (96 - 0x00e9) & 0xffff },
-    { start: 0x0100, end: 0x0100 + extraGlyphCount - 1, delta: (97 - 0x0100) & 0xffff },
-    { start: 0xffff, end: 0xffff, delta: 1 },
-  ];
-  const f4Len = 16 + segs.length * 8;
+  // Build Format 4 cmap for contiguous runs + sentinel
+  const segCount = segs.length;
+  const f4EntrySelector = Math.floor(Math.log2(segCount));
+  const f4SearchRange = (1 << f4EntrySelector) * 2;
+  const segCountX2 = segCount * 2;
+  const f4RangeShift = segCountX2 - f4SearchRange;
+  const f4Len = 16 + segCount * 8;
   const cmap = new Uint8Array(4 + 8 + f4Len);
   const cv = new DataView(cmap.buffer);
   cv.setUint16(0, 0, false);
@@ -135,15 +142,15 @@ function buildTestTtf(extraGlyphCount = 300, extraTables = []) {
   cv.setUint32(8, 12, false);
   cv.setUint16(12, 4, false);
   cv.setUint16(14, f4Len, false);
-  cv.setUint16(18, segs.length * 2, false);
-  cv.setUint16(20, 8, false);
-  cv.setUint16(22, 2, false);
-  cv.setUint16(24, 0, false);
-  for (let i = 0; i < segs.length; i++) {
+  cv.setUint16(18, segCountX2, false);
+  cv.setUint16(20, f4SearchRange, false);
+  cv.setUint16(22, f4EntrySelector, false);
+  cv.setUint16(24, f4RangeShift, false);
+  for (let i = 0; i < segCount; i++) {
     cv.setUint16(26 + i * 2, segs[i].end, false);
-    cv.setUint16(26 + segs.length * 2 + 2 + i * 2, segs[i].start, false);
-    cv.setUint16(26 + segs.length * 4 + 2 + i * 2, segs[i].delta, false);
-    cv.setUint16(26 + segs.length * 6 + 2 + i * 2, 0, false);
+    cv.setUint16(26 + segCount * 2 + 2 + i * 2, segs[i].start, false);
+    cv.setUint16(26 + segCount * 4 + 2 + i * 2, segs[i].delta, false);
+    cv.setUint16(26 + segCount * 6 + 2 + i * 2, 0, false);
   }
 
   const tables = [
@@ -188,6 +195,30 @@ function buildTestTtf(extraGlyphCount = 300, extraTables = []) {
     dv.setUint32(rec + 12, buf.length, false);
   }
   return out;
+}
+
+function makeTestFontObj(rawTtf) {
+  return {
+    family: 'TestFont',
+    weight: 400,
+    style: 'normal',
+    mimeType: 'font/truetype',
+    cssFormat: 'truetype',
+    base64: bytesToBase64(rawTtf),
+    bytes: rawTtf.length,
+  };
+}
+
+function sumUint32Be(bytes) {
+  let sum = 0;
+  for (let i = 0; i < bytes.length; i += 4) {
+    const b0 = bytes[i] ?? 0;
+    const b1 = bytes[i + 1] ?? 0;
+    const b2 = bytes[i + 2] ?? 0;
+    const b3 = bytes[i + 3] ?? 0;
+    sum = (sum + (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0)) >>> 0;
+  }
+  return sum >>> 0;
 }
 
 describe('extractUsedCodepoints', () => {
@@ -250,16 +281,8 @@ describe('extractUsedCodepoints', () => {
 
 describe('subsetFontIfPossible', () => {
   it('produces a valid standalone TTF subset with cmap, name, OS/2, and post tables', async () => {
-    const rawTtf = buildTestTtf(300);
-    const fontObj = {
-      family: 'TestFont',
-      weight: 400,
-      style: 'normal',
-      mimeType: 'font/truetype',
-      cssFormat: 'truetype',
-      base64: bytesToBase64(rawTtf),
-      bytes: rawTtf.length,
-    };
+    const rawTtf = buildTestTtf();
+    const fontObj = makeTestFontObj(rawTtf);
 
     const cps = extractUsedCodepoints(
       `<svg xmlns="http://www.w3.org/2000/svg"><text>ABé</text></svg>`,
@@ -274,9 +297,7 @@ describe('subsetFontIfPossible', () => {
     expect(result.droppedLayoutTables).toBe(false);
 
     // Re-parse subset output with fontkit to verify standalone web-font tables
-    const reparsed = fontkitCreate(
-      Uint8Array.from(atob(result.base64), (c) => c.charCodeAt(0)),
-    );
+    const reparsed = fontkitCreate(base64ToBytes(result.base64));
     for (const tag of ['cmap', 'head', 'hhea', 'hmtx', 'maxp', 'name', 'OS/2', 'post', 'glyf', 'loca']) {
       expect(reparsed.directory.tables[tag]).toBeDefined();
     }
@@ -310,52 +331,199 @@ describe('subsetFontIfPossible', () => {
     expect(await subsetFontIfPossible(otfFont, null)).toBe(otfFont);
   });
 
-  it('caches subsetting promises/results in WeakMap for identical fontObj and codepoints Set', async () => {
-    const rawTtf = buildTestTtf(300);
-    const fontObj = {
-      family: 'TestFont',
-      weight: 400,
-      style: 'normal',
-      mimeType: 'font/truetype',
-      cssFormat: 'truetype',
-      base64: bytesToBase64(rawTtf),
-      bytes: rawTtf.length,
-    };
+  it('retains the original font unchanged when Arabic text (سلام) requires GSUB shaping', async () => {
+    const gsub = new Uint8Array([0, 1, 0, 0, 0, 10, 0, 10, 0, 10, 0, 0]);
+    const rawTtf = buildTestTtf({
+      extraRanges: [[0x0627, 0x064a]],
+      extraTables: [['GSUB', gsub]],
+    });
+    const fontObj = makeTestFontObj(rawTtf);
+
+    const arabicCps = new Set([...'سلام'].map((ch) => ch.codePointAt(0)));
+    expect(await subsetFontIfPossible(fontObj, arabicCps)).toBe(fontObj);
+
+    const svgCps = extractUsedCodepoints(
+      `<svg xmlns="http://www.w3.org/2000/svg"><text>سلام</text></svg>`,
+    );
+    expect(await subsetFontIfPossible(fontObj, svgCps)).toBe(fontObj);
+
+    // Simple Latin text with GSUB still subsets cleanly
+    const latinResult = await subsetFontIfPossible(fontObj, new Set([65, 66]));
+    expect(latinResult).not.toBe(fontObj);
+    expect(latinResult.droppedLayoutTables).toBe(true);
+  });
+
+  it('retains the original font unchanged for morx with combining marks', async () => {
+    const morx = new Uint8Array([0, 2, 0, 0, 0, 0, 0, 0]);
+    const rawTtf = buildTestTtf({
+      extraTables: [['morx', morx]],
+    });
+    const fontObj = makeTestFontObj(rawTtf);
+    expect(await subsetFontIfPossible(fontObj, new Set([65, 0x0301]))).toBe(fontObj);
+  });
+
+  it('retains the original font unchanged for COLR, vhea, and other unsupported tables', async () => {
     const cps = new Set([65, 66]);
+    for (const tag of ['COLR', 'vhea', 'vmtx', 'SVG ', 'fvar']) {
+      const dummyTable = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]);
+      const rawTtf = buildTestTtf({
+        extraTables: [[tag, dummyTable]],
+      });
+      const fontObj = makeTestFontObj(rawTtf);
+      expect(await subsetFontIfPossible(fontObj, cps)).toBe(fontObj);
+    }
+  });
+
+  it('caches equivalent calls and invalidates when codepoints Set or base64 mutates', async () => {
+    const rawTtf = buildTestTtf();
+    const fontObj = makeTestFontObj(rawTtf);
+    const cps = new Set([65, 66]);
+
     const firstPromise = subsetFontIfPossible(fontObj, cps);
     const secondPromise = subsetFontIfPossible(fontObj, cps);
     expect(secondPromise).toBe(firstPromise);
 
     const [first, second] = await Promise.all([firstPromise, secondPromise]);
     expect(second).toBe(first);
+    expect(fontkitCreate(base64ToBytes(first.base64)).glyphForCodePoint(0x0100).id).toBe(0);
+
+    // Mutating the Set in place must miss the cache and include the new codepoint
+    cps.add(0x0100);
+    const updated = await subsetFontIfPossible(fontObj, cps);
+    expect(updated).not.toBe(first);
+    expect(
+      fontkitCreate(base64ToBytes(updated.base64)).glyphForCodePoint(0x0100).id,
+    ).toBeGreaterThan(0);
+
+    // Unmutated repeat returns exact same cached result
+    expect(await subsetFontIfPossible(fontObj, cps)).toBe(updated);
+
+    // Mutating fontObj.base64 must miss the cache instead of returning a stale subset
+    const altRawTtf = buildTestTtf({ extraGlyphCount: 310 });
+    fontObj.base64 = bytesToBase64(altRawTtf);
+    fontObj.bytes = altRawTtf.length;
+    const afterBase64Mutation = await subsetFontIfPossible(fontObj, cps);
+    expect(afterBase64Mutation).not.toBe(updated);
+    expect(afterBase64Mutation.originalBytes).toBe(altRawTtf.length);
+
+    // Mutating codepoints synchronously while a call is in-flight must not pollute the first call
+    const freshFont = makeTestFontObj(rawTtf);
+    const raceCps = new Set([65, 66]);
+    const inFlight = subsetFontIfPossible(freshFont, raceCps);
+    raceCps.add(0x0101);
+    const later = subsetFontIfPossible(freshFont, raceCps);
+    expect(later).not.toBe(inFlight);
+    const [resA, resB] = await Promise.all([inFlight, later]);
+    expect(fontkitCreate(base64ToBytes(resA.base64)).glyphForCodePoint(0x0101).id).toBe(0);
+    expect(
+      fontkitCreate(base64ToBytes(resB.base64)).glyphForCodePoint(0x0101).id,
+    ).toBeGreaterThan(0);
   });
 
   it('preserves gasp table and reports droppedLayoutTables when kern/GPOS is present', async () => {
     const gasp = new Uint8Array([0, 0, 0, 1, 0xff, 0xff, 0, 2]);
     const kern = new Uint8Array([0, 0, 0, 0]);
-    const rawTtf = buildTestTtf(300, [
-      ['gasp', gasp],
-      ['kern', kern],
-    ]);
-    const fontObj = {
-      family: 'TestFont',
-      weight: 400,
-      style: 'normal',
-      mimeType: 'font/truetype',
-      cssFormat: 'truetype',
-      base64: bytesToBase64(rawTtf),
-      bytes: rawTtf.length,
-    };
+    const rawTtf = buildTestTtf({
+      extraTables: [
+        ['gasp', gasp],
+        ['kern', kern],
+      ],
+    });
+    const fontObj = makeTestFontObj(rawTtf);
     const cps = new Set([65, 66]);
     const result = await subsetFontIfPossible(fontObj, cps);
 
     expect(result).not.toBe(fontObj);
     expect(result.droppedLayoutTables).toBe(true);
 
-    const reparsed = fontkitCreate(
-      Uint8Array.from(atob(result.base64), (c) => c.charCodeAt(0)),
-    );
+    const reparsed = fontkitCreate(base64ToBytes(result.base64));
     expect(reparsed.directory.tables.gasp).toBeDefined();
     expect(reparsed.directory.tables.kern).toBeUndefined();
+  });
+
+  it('produces an OpenType-valid SFNT binary (directory order, 4-byte alignment, checksums, gasp, cmap sentinel)', async () => {
+    const gasp = new Uint8Array([0, 0, 0, 1, 0xff, 0xff, 0, 2]);
+    const gpos = new Uint8Array([0, 1, 0, 0, 0, 10, 0, 10, 0, 10]);
+    const rawTtf = buildTestTtf({
+      extraTables: [
+        ['gasp', gasp],
+        ['GPOS', gpos],
+      ],
+    });
+    const fontObj = makeTestFontObj(rawTtf);
+    const result = await subsetFontIfPossible(fontObj, new Set([65, 66, 0x00e9]));
+
+    expect(result).not.toBe(fontObj);
+    expect(result.droppedLayoutTables).toBe(true);
+
+    const raw = base64ToBytes(result.base64);
+    expect(raw.length % 4).toBe(0);
+
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    expect(view.getUint32(0, false)).toBe(0x00010000);
+    const numTables = view.getUint16(4, false);
+    const expectedEntrySelector = Math.floor(Math.log2(numTables));
+    const expectedSearchRange = (1 << expectedEntrySelector) * 16;
+    expect(view.getUint16(6, false)).toBe(expectedSearchRange);
+    expect(view.getUint16(8, false)).toBe(expectedEntrySelector);
+    expect(view.getUint16(10, false)).toBe(numTables * 16 - expectedSearchRange);
+
+    const parsedTables = new Map();
+    let prevTag = '';
+    for (let i = 0; i < numTables; i++) {
+      const rec = 12 + i * 16;
+      const tag = String.fromCharCode(raw[rec], raw[rec + 1], raw[rec + 2], raw[rec + 3]);
+      if (prevTag) expect(prevTag < tag).toBe(true);
+      prevTag = tag;
+
+      const checkSum = view.getUint32(rec + 4, false);
+      const offset = view.getUint32(rec + 8, false);
+      const length = view.getUint32(rec + 12, false);
+      expect(offset % 4).toBe(0);
+      expect(offset + length).toBeLessThanOrEqual(raw.length);
+
+      const tableSlice = raw.subarray(offset, offset + length);
+      const bytesForSum =
+        tag === 'head'
+          ? (() => {
+              const copy = new Uint8Array(tableSlice);
+              copy.fill(0, 8, 12);
+              return copy;
+            })()
+          : tableSlice;
+      expect(sumUint32Be(bytesForSum)).toBe(checkSum);
+      parsedTables.set(tag, tableSlice);
+    }
+
+    // Whole-font checksum adjustment in head must make entire SFNT sum mod 2^32 === 0xb1b0afba
+    expect(sumUint32Be(raw)).toBe(0xb1b0afba);
+
+    // gasp table must be preserved byte-for-byte
+    expect(parsedTables.get('gasp')).toEqual(gasp);
+    expect(parsedTables.has('GPOS')).toBe(false);
+
+    // Verify format-4 cmap sentinel segment (0xFFFF -> gid 0) directly in raw bytes
+    const cmap = parsedTables.get('cmap');
+    const cv = new DataView(cmap.buffer, cmap.byteOffset, cmap.byteLength);
+    const numSubtables = cv.getUint16(2, false);
+    expect(numSubtables).toBeGreaterThanOrEqual(1);
+    let checkedFormat4 = false;
+    for (let i = 0; i < numSubtables; i++) {
+      const stOff = cv.getUint32(4 + i * 8 + 4, false);
+      if (cv.getUint16(stOff, false) !== 4) continue;
+      checkedFormat4 = true;
+      const segCount = cv.getUint16(stOff + 6, false) / 2;
+      const last = segCount - 1;
+      const endOff = stOff + 14;
+      const startOff = endOff + segCount * 2 + 2;
+      const deltaOff = startOff + segCount * 2;
+      const rangeOff = deltaOff + segCount * 2;
+      expect(cv.getUint16(endOff + last * 2, false)).toBe(0xffff);
+      expect(cv.getUint16(startOff + last * 2, false)).toBe(0xffff);
+      expect(cv.getUint16(rangeOff + last * 2, false)).toBe(0);
+      const idDelta = cv.getInt16(deltaOff + last * 2, false);
+      expect((0xffff + idDelta) & 0xffff).toBe(0);
+    }
+    expect(checkedFormat4).toBe(true);
   });
 });

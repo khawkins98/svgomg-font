@@ -393,6 +393,21 @@
       </ul>
     </dialog>
 
+    <template id="tpl-os-guide">
+      <details class="system-font-os-guide">
+        <summary>How to temporarily disable it to verify</summary>
+        <ul>
+          <li><strong>macOS</strong> — Open <em>Font Book</em>, find the font, then choose <em>File › Disable Font</em>. Re-enable the same way when done.</li>
+          <li><strong>Windows</strong> — <em>Settings › Personalization › Fonts</em>, find the font, and uncheck "Show in the font list". Or open <em>Control Panel › Fonts</em> and right-click › Hide.</li>
+          <li><strong>Linux</strong> — Move the font file out of <code>~/.fonts/</code> or <code>/usr/share/fonts/</code>, then run <code>fc-cache -f</code>.</li>
+        </ul>
+      </details>
+    </template>
+
+    <template id="tpl-local-font-hint">
+      <p class="detect-local-browser-hint">Using <strong>Chrome or Edge</strong>? We can automatically detect and embed this font if it's installed on your device. <a href="https://developer.mozilla.org/en-US/docs/Web/API/Local_Font_Access_API#browser_compatibility" target="_blank" rel="noopener noreferrer">Firefox and Safari don't yet support this API.</a></p>
+    </template>
+
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

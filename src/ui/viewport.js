@@ -10,6 +10,83 @@ const PANEL_MIN_W = 200;
 const PANEL_MIN_H = 60;
 
 /**
+ * Wait until an <img> has finished loading and decoding cleanly.
+ * Rejects if decoding or loading fails.
+ *
+ * @param {HTMLImageElement} img
+ * @returns {Promise<void>}
+ */
+function waitForReady(img) {
+  if (typeof img.decode === 'function') return img.decode();
+  if (img.complete && img.naturalWidth > 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      img.removeEventListener('load', onLoad);
+      img.removeEventListener('error', onError);
+    };
+    const onLoad = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error('Image load failed'));
+    };
+    img.addEventListener('load', onLoad);
+    img.addEventListener('error', onError);
+  });
+}
+
+/**
+ * Capture a pointer and manage move/end listeners filtered to `e.pointerId`.
+ *
+ * @param {HTMLElement} target
+ * @param {PointerEvent} e
+ * @param {{
+ *   cursor?: string,
+ *   targetBody?: boolean,
+ *   userSelect?: boolean,
+ *   onMove?: (ev: PointerEvent) => void,
+ *   onEnd?: (ev: PointerEvent) => void,
+ * }} [opts]
+ */
+function startPointerDrag(
+  target,
+  e,
+  { cursor = '', targetBody = false, userSelect = targetBody, onMove, onEnd } = {},
+) {
+  const pointerId = e.pointerId;
+  const styleHost = targetBody ? document.body : target;
+  try {
+    target.setPointerCapture?.(pointerId);
+  } catch {}
+  if (cursor) styleHost.style.cursor = cursor;
+  if (userSelect) styleHost.style.userSelect = 'none';
+
+  let ended = false;
+  const handleMove = (ev) => {
+    if (ev.pointerId !== pointerId) return;
+    onMove?.(ev);
+  };
+  const handleEnd = (ev) => {
+    if (ev.pointerId !== pointerId || ended) return;
+    ended = true;
+    if (cursor) styleHost.style.cursor = '';
+    if (userSelect) styleHost.style.userSelect = '';
+    target.removeEventListener('pointermove', handleMove);
+    target.removeEventListener('pointerup', handleEnd);
+    target.removeEventListener('pointercancel', handleEnd);
+    target.removeEventListener('lostpointercapture', handleEnd);
+    onEnd?.(ev);
+  };
+
+  target.addEventListener('pointermove', handleMove);
+  target.addEventListener('pointerup', handleEnd);
+  target.addEventListener('pointercancel', handleEnd);
+  target.addEventListener('lostpointercapture', handleEnd);
+}
+
+/**
  * Create the preview viewport controller.
  *
  * @param {{
@@ -18,6 +95,7 @@ const PANEL_MIN_H = 60;
  *   beforeEl: HTMLElement,
  *   afterEl: HTMLElement,
  *   panels?: Array<{panel: HTMLElement, dragBar: HTMLElement}>,
+ *   onPreviewError?: ((pane: 'before' | 'after') => void) | null,
  * }} opts
  */
 export function createViewportController({
@@ -26,137 +104,255 @@ export function createViewportController({
   beforeEl,
   afterEl,
   panels = [],
+  onPreviewError = null,
 }) {
   let zoom = 0.6;
   let panX = 0;
   let panY = 0;
   let rafId = null;
   let pendingClamp = false;
+  let pendingMeasure = false;
+  let pendingZoom = false;
+  let dragGen = 0;
 
-  const paneWraps = new Map();
-  const paneTokens = new Map([
-    [beforeEl, 0],
-    [afterEl, 0],
-  ]);
-  const activeUrls = new Map([
-    [beforeEl, new Set()],
-    [afterEl, new Set()],
+  const createPaneState = () => ({
+    token: 0,
+    wrap: null,
+    url: null,
+    pendingUrl: null,
+    fw: 0,
+    fh: 0,
+    iw: 0,
+    ih: 0,
+    dw: 0,
+    dh: 0,
+  });
+
+  const paneState = new Map([
+    [beforeEl, createPaneState()],
+    [afterEl, createPaneState()],
   ]);
 
-  function revokePaneUrls(node) {
-    const urls = activeUrls.get(node);
-    if (!urls) return;
-    for (const u of urls) {
-      URL.revokeObjectURL(u);
+  function getState(node) {
+    let state = paneState.get(node);
+    if (!state) {
+      state = createPaneState();
+      paneState.set(node, state);
     }
-    urls.clear();
+    return state;
   }
 
-  function applyTransform() {
+  function revokeStateUrls(state) {
+    if (state.url) {
+      URL.revokeObjectURL(state.url);
+      state.url = null;
+    }
+    if (state.pendingUrl) {
+      URL.revokeObjectURL(state.pendingUrl);
+      state.pendingUrl = null;
+    }
+  }
+
+  function clearPaneState(state) {
+    state.token++;
+    state.wrap = null;
+    state.fw = 0;
+    state.fh = 0;
+    state.iw = 0;
+    state.ih = 0;
+    state.dw = 0;
+    state.dh = 0;
+    revokeStateUrls(state);
+  }
+
+  function applyTransform({ needsMeasure = false, zoomChanged = false, doClamp = false } = {}) {
     if (!document.body.classList.contains('has-file')) return;
-    // Pass 1: batch layout reads before any style writes to avoid interleaved reflows.
-    const measurements = [];
-    for (const wrap of paneWraps.values()) {
-      const child = wrap.firstElementChild;
+    // Pass 1: batch all layout reads before any style writes to avoid interleaved reflows.
+    const paneOps = [];
+    for (const state of paneState.values()) {
+      if (!state.wrap) continue;
+      const child = state.wrap.firstElementChild;
       if (!child) continue;
-      const fw = wrap.clientWidth;
-      const fh = wrap.clientHeight;
-      if (!fw || !fh) continue;
-      measurements.push({ wrap, child, fw, fh });
+      const shouldMeasure = needsMeasure || !state.fw || !state.fh;
+      if (shouldMeasure) {
+        const fw = state.wrap.clientWidth;
+        const fh = state.wrap.clientHeight;
+        if (!fw || !fh) continue;
+        state.fw = fw;
+        state.fh = fh;
+      }
+      const shouldResize = shouldMeasure || zoomChanged || !state.dw || !state.dh;
+      paneOps.push({ state, child, shouldResize });
     }
-    // Pass 2: write only the 4 dynamic box geometry properties (static positioning lives in CSS).
-    for (const { wrap, child, fw, fh } of measurements) {
-      const iw = parseFloat(wrap.dataset.svgW) || fw;
-      const ih = parseFloat(wrap.dataset.svgH) || fh;
-      const fit = Math.min(fw / iw, fh / ih);
-      const dw = iw * fit * zoom;
-      const dh = ih * fit * zoom;
 
-      child.style.width = `${dw}px`;
-      child.style.height = `${dh}px`;
-      child.style.left = `${fw / 2 - dw / 2 + panX}px`;
-      child.style.top = `${fh / 2 - dh / 2 + panY}px`;
+    const clampOps = [];
+    if (doClamp) {
+      const cw = splitView.clientWidth;
+      const ch = splitView.clientHeight;
+      if (cw && ch) {
+        for (const { panel } of panels) {
+          if (!panel.style.left && !panel.style.top) continue;
+          const pw = panel.offsetWidth;
+          const ph = panel.offsetHeight;
+          const curL = parseFloat(panel.style.left) || 0;
+          const curT = parseFloat(panel.style.top) || 0;
+          const maxL = Math.max(PANEL_MARGIN, cw - pw - PANEL_MARGIN);
+          const maxT = Math.max(PANEL_MARGIN, ch - ph - PANEL_MARGIN);
+          clampOps.push({
+            panel,
+            left: Math.min(maxL, Math.max(PANEL_MARGIN, curL)),
+            top: Math.min(maxT, Math.max(PANEL_MARGIN, curT)),
+          });
+        }
+      }
+    }
+
+    // Pass 2: batch all style writes (static positioning lives in CSS).
+    for (const { state, child, shouldResize } of paneOps) {
+      if (shouldResize) {
+        const iw = state.iw || state.fw;
+        const ih = state.ih || state.fh;
+        const fit = Math.min(state.fw / iw, state.fh / ih);
+        state.dw = iw * fit * zoom;
+        state.dh = ih * fit * zoom;
+        child.style.width = `${state.dw}px`;
+        child.style.height = `${state.dh}px`;
+      }
+      child.style.left = `${state.fw / 2 - state.dw / 2 + panX}px`;
+      child.style.top = `${state.fh / 2 - state.dh / 2 + panY}px`;
+    }
+    for (const { panel, left, top } of clampOps) {
+      panel.style.left = `${left}px`;
+      panel.style.top = `${top}px`;
     }
   }
 
-  function scheduleTransform(shouldClamp = false) {
-    pendingClamp ||= shouldClamp;
+  function scheduleTransform({ clamp = false, measure = false, zoomChanged = false } = {}) {
+    pendingClamp ||= clamp;
+    pendingMeasure ||= measure;
+    pendingZoom ||= zoomChanged;
     if (rafId != null) return;
     rafId = requestAnimationFrame(() => {
       rafId = null;
       const doClamp = pendingClamp;
+      const needsMeasure = pendingMeasure;
+      const didZoom = pendingZoom;
       pendingClamp = false;
-      applyTransform();
-      if (doClamp) clampAllPanels();
+      pendingMeasure = false;
+      pendingZoom = false;
+      applyTransform({ needsMeasure, zoomChanged: didZoom, doClamp });
     });
   }
 
   async function renderPane(node, svgText, dims = null) {
-    const myToken = (paneTokens.get(node) ?? 0) + 1;
-    paneTokens.set(node, myToken);
+    const state = getState(node);
+    const myToken = ++state.token;
+    if (state.pendingUrl) {
+      URL.revokeObjectURL(state.pendingUrl);
+      state.pendingUrl = null;
+    }
 
     const { width, height } = dims ?? extractSvgDimensions(svgText);
+    const iw = width > 0 ? width : 0;
+    const ih = height > 0 ? height : 0;
+
     const wrap = document.createElement('div');
     wrap.className = 'zoom-wrap';
-    if (width && height) {
-      wrap.dataset.svgW = String(width);
-      wrap.dataset.svgH = String(height);
-    }
 
     const blob = new Blob([svgText], { type: 'image/svg+xml' });
     const url = URL.createObjectURL(blob);
-    let urls = activeUrls.get(node);
-    if (!urls) {
-      urls = new Set();
-      activeUrls.set(node, urls);
-    }
-    urls.add(url);
-
-    const releaseUrl = (u) => {
-      if (urls.has(u)) {
-        URL.revokeObjectURL(u);
-        urls.delete(u);
-      }
-    };
-
-    let swapped = false;
-    let loaded = false;
-    const onSettle = () => {
-      loaded = true;
-      if (swapped) releaseUrl(url);
-    };
 
     const img = document.createElement('img');
     // Decorative: the user loaded this SVG themselves; reading a blob URL
     // adds no useful information for assistive technology.
     img.alt = '';
-    img.onload = onSettle;
-    img.onerror = onSettle;
-    img.src = url;
     wrap.appendChild(img);
 
-    const commit = () => {
-      if (paneTokens.get(node) !== myToken) {
-        releaseUrl(url);
-        return;
+    const paneName = node === beforeEl ? 'before' : 'after';
+
+    const commitToState = () => {
+      if (state.url) {
+        URL.revokeObjectURL(state.url);
+        state.url = null;
       }
-      for (const oldUrl of [...urls]) {
-        if (oldUrl !== url) releaseUrl(oldUrl);
-      }
+      state.pendingUrl = null;
+      state.wrap = wrap;
+      state.url = url;
+      state.iw = iw;
+      state.ih = ih;
+      state.fw = 0;
+      state.fh = 0;
+      state.dw = 0;
+      state.dh = 0;
       node.replaceChildren(wrap);
-      paneWraps.set(node, wrap);
-      swapped = true;
-      if (loaded || img.complete) releaseUrl(url);
-      applyTransform();
     };
 
-    if (!paneWraps.has(node)) {
-      commit();
+    if (!state.wrap) {
+      img.onload = () => {
+        if (state.url === url) {
+          URL.revokeObjectURL(url);
+          state.url = null;
+        }
+      };
+      img.onerror = () => {
+        if (state.url === url) {
+          URL.revokeObjectURL(url);
+          state.url = null;
+        }
+        if (state.token === myToken) {
+          onPreviewError?.(paneName);
+        }
+      };
+      commitToState();
+      img.src = url;
+      applyTransform();
       return;
     }
 
-    await (typeof img.decode === 'function' ? img.decode().catch(() => {}) : Promise.resolve());
-    commit();
+    state.pendingUrl = url;
+    let loaded = false;
+    img.onload = () => {
+      loaded = true;
+      if (state.url === url) {
+        URL.revokeObjectURL(url);
+        state.url = null;
+      }
+    };
+    img.onerror = () => {
+      if (state.url === url) {
+        URL.revokeObjectURL(url);
+        state.url = null;
+      }
+    };
+    img.src = url;
+
+    try {
+      await waitForReady(img);
+    } catch {
+      if (state.pendingUrl === url) {
+        URL.revokeObjectURL(url);
+        state.pendingUrl = null;
+      }
+      if (state.token === myToken) {
+        onPreviewError?.(paneName);
+      }
+      return;
+    }
+
+    if (state.token !== myToken) {
+      if (state.pendingUrl === url) {
+        URL.revokeObjectURL(url);
+        state.pendingUrl = null;
+      }
+      return;
+    }
+
+    commitToState();
+    if (loaded || img.complete) {
+      URL.revokeObjectURL(url);
+      state.url = null;
+    }
+    applyTransform();
   }
 
   function setSplitPct(pct) {
@@ -171,25 +367,6 @@ export function createViewportController({
     splitView.style.removeProperty('--split');
     splitHandle.setAttribute('aria-valuenow', '50');
     splitHandle.setAttribute('aria-valuetext', '50% before, 50% after');
-  }
-
-  function clampPanelToBounds(panel) {
-    if (!panel.style.left && !panel.style.top) return;
-    const cw = splitView.clientWidth;
-    const ch = splitView.clientHeight;
-    if (!cw || !ch) return;
-    const pw = panel.offsetWidth;
-    const ph = panel.offsetHeight;
-    const curL = parseFloat(panel.style.left) || 0;
-    const curT = parseFloat(panel.style.top) || 0;
-    const maxL = Math.max(PANEL_MARGIN, cw - pw - PANEL_MARGIN);
-    const maxT = Math.max(PANEL_MARGIN, ch - ph - PANEL_MARGIN);
-    panel.style.left = `${Math.min(maxL, Math.max(PANEL_MARGIN, curL))}px`;
-    panel.style.top = `${Math.min(maxT, Math.max(PANEL_MARGIN, curT))}px`;
-  }
-
-  function clampAllPanels() {
-    for (const { panel } of panels) clampPanelToBounds(panel);
   }
 
   function resetPanels() {
@@ -254,19 +431,22 @@ export function createViewportController({
     });
 
     function beginInteraction(e, dir) {
+      const myDragGen = dragGen;
       const r = panel.getBoundingClientRect();
       const cw = splitView.clientWidth || window.innerWidth;
       const ch = splitView.clientHeight || window.innerHeight;
       const cs = getComputedStyle(panel);
+      const minW = parseFloat(cs.minWidth) || PANEL_MIN_W;
+      const minH = parseFloat(cs.minHeight) || PANEL_MIN_H;
       const cssMaxW = parseFloat(cs.maxWidth);
       const cssMaxH = parseFloat(cs.maxHeight);
       const maxAllowedW = Math.min(
         Number.isFinite(cssMaxW) ? cssMaxW : cw,
-        Math.max(PANEL_MIN_W, cw - PANEL_MARGIN * 2),
+        Math.max(minW, cw - PANEL_MARGIN * 2),
       );
       const maxAllowedH = Math.min(
         Number.isFinite(cssMaxH) ? cssMaxH : ch,
-        Math.max(PANEL_MIN_H, ch - PANEL_MARGIN * 2),
+        Math.max(minH, ch - PANEL_MARGIN * 2),
       );
 
       const startX = e.clientX;
@@ -285,16 +465,18 @@ export function createViewportController({
         panel.style.height = `${startH}px`;
       }
 
-      panel.setPointerCapture(e.pointerId);
-      document.body.style.cursor = dir ? `${dir}-resize` : 'grabbing';
-      document.body.style.userSelect = 'none';
+      let moveRafId = null;
+      let latestX = startX;
+      let latestY = startY;
 
-      const onMove = (ev) => {
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
+      const applyMove = () => {
+        moveRafId = null;
+        if (myDragGen !== dragGen) return;
+        const dx = latestX - startX;
+        const dy = latestY - startY;
         if (!dir) {
-          const maxL = Math.max(PANEL_MARGIN, cw - panel.offsetWidth - PANEL_MARGIN);
-          const maxT = Math.max(PANEL_MARGIN, ch - panel.offsetHeight - PANEL_MARGIN);
+          const maxL = Math.max(PANEL_MARGIN, cw - startW - PANEL_MARGIN);
+          const maxT = Math.max(PANEL_MARGIN, ch - startH - PANEL_MARGIN);
           panel.style.left = `${Math.min(maxL, Math.max(PANEL_MARGIN, startL + dx))}px`;
           panel.style.top = `${Math.min(maxT, Math.max(PANEL_MARGIN, startT + dy))}px`;
           return;
@@ -302,64 +484,63 @@ export function createViewportController({
 
         if (dir.includes('e')) {
           const avail = Math.min(maxAllowedW, cw - startL - PANEL_MARGIN);
-          panel.style.width = `${Math.max(PANEL_MIN_W, Math.min(avail, startW + dx))}px`;
+          panel.style.width = `${Math.max(minW, Math.min(avail, startW + dx))}px`;
         }
         if (dir.includes('s')) {
           const avail = Math.min(maxAllowedH, ch - startT - PANEL_MARGIN);
-          panel.style.height = `${Math.max(PANEL_MIN_H, Math.min(avail, startH + dy))}px`;
+          panel.style.height = `${Math.max(minH, Math.min(avail, startH + dy))}px`;
         }
         if (dir.includes('w')) {
           const rightEdge = startL + startW;
           const avail = Math.min(maxAllowedW, rightEdge - PANEL_MARGIN);
-          const nw = Math.max(PANEL_MIN_W, Math.min(avail, startW - dx));
+          const nw = Math.max(minW, Math.min(avail, startW - dx));
           panel.style.width = `${nw}px`;
           panel.style.left = `${rightEdge - nw}px`;
         }
         if (dir.includes('n')) {
           const bottomEdge = startT + startH;
           const avail = Math.min(maxAllowedH, bottomEdge - PANEL_MARGIN);
-          const nh = Math.max(PANEL_MIN_H, Math.min(avail, startH - dy));
+          const nh = Math.max(minH, Math.min(avail, startH - dy));
           panel.style.height = `${nh}px`;
           panel.style.top = `${bottomEdge - nh}px`;
         }
       };
 
-      const cleanup = () => {
-        document.body.style.cursor = '';
-        document.body.style.userSelect = '';
-        panel.removeEventListener('pointermove', onMove);
-        panel.removeEventListener('pointerup', cleanup);
-        panel.removeEventListener('pointercancel', cleanup);
-        panel.removeEventListener('lostpointercapture', cleanup);
-      };
-
-      panel.addEventListener('pointermove', onMove);
-      panel.addEventListener('pointerup', cleanup);
-      panel.addEventListener('pointercancel', cleanup);
-      panel.addEventListener('lostpointercapture', cleanup);
+      startPointerDrag(panel, e, {
+        cursor: dir ? `${dir}-resize` : 'grabbing',
+        targetBody: true,
+        onMove(ev) {
+          latestX = ev.clientX;
+          latestY = ev.clientY;
+          if (moveRafId == null) {
+            moveRafId = requestAnimationFrame(applyMove);
+          }
+        },
+        onEnd(ev) {
+          if (moveRafId != null) {
+            cancelAnimationFrame(moveRafId);
+            moveRafId = null;
+            if (ev?.type === 'pointerup') applyMove();
+          }
+        },
+      });
     }
   }
 
   // Split-view drag & keyboard handle
-  let splitting = false;
   splitHandle.addEventListener('pointerdown', (e) => {
     if (!e.isPrimary || e.button !== 0) return;
     e.preventDefault();
-    splitting = true;
-    splitHandle.setPointerCapture(e.pointerId);
-  });
-  splitHandle.addEventListener('pointermove', (e) => {
-    if (!splitting) return;
     const rect = splitView.getBoundingClientRect();
     if (!rect.width) return;
-    setSplitPct(((e.clientX - rect.left) / rect.width) * 100);
+    startPointerDrag(splitHandle, e, {
+      cursor: 'col-resize',
+      targetBody: true,
+      onMove(ev) {
+        setSplitPct(((ev.clientX - rect.left) / rect.width) * 100);
+      },
+    });
   });
-  const endSplit = () => {
-    splitting = false;
-  };
-  splitHandle.addEventListener('pointerup', endSplit);
-  splitHandle.addEventListener('pointercancel', endSplit);
-  splitHandle.addEventListener('lostpointercapture', endSplit);
   splitHandle.addEventListener('keydown', (e) => {
     if (
       e.key !== 'ArrowLeft' &&
@@ -401,7 +582,7 @@ export function createViewportController({
       panX = cx - (cx - panX) * actualFactor;
       panY = cy - (cy - panY) * actualFactor;
       zoom = nextZoom;
-      scheduleTransform(false);
+      scheduleTransform({ zoomChanged: true });
     },
     { passive: false },
   );
@@ -412,28 +593,18 @@ export function createViewportController({
     if (e.target.closest('.hud, .split-handle, button, input, a, label, select')) return;
     if (!document.body.classList.contains('has-file')) return;
     e.preventDefault();
-    splitView.setPointerCapture(e.pointerId);
     const sx = e.clientX;
     const sy = e.clientY;
     const px0 = panX;
     const py0 = panY;
-    splitView.style.cursor = 'grabbing';
-    const onMove = (ev) => {
-      panX = px0 + ev.clientX - sx;
-      panY = py0 + ev.clientY - sy;
-      scheduleTransform(false);
-    };
-    const cleanup = () => {
-      splitView.style.cursor = '';
-      splitView.removeEventListener('pointermove', onMove);
-      splitView.removeEventListener('pointerup', cleanup);
-      splitView.removeEventListener('pointercancel', cleanup);
-      splitView.removeEventListener('lostpointercapture', cleanup);
-    };
-    splitView.addEventListener('pointermove', onMove);
-    splitView.addEventListener('pointerup', cleanup);
-    splitView.addEventListener('pointercancel', cleanup);
-    splitView.addEventListener('lostpointercapture', cleanup);
+    startPointerDrag(splitView, e, {
+      cursor: 'grabbing',
+      onMove(ev) {
+        panX = px0 + ev.clientX - sx;
+        panY = py0 + ev.clientY - sy;
+        scheduleTransform();
+      },
+    });
   });
 
   // Double-click canvas to reset zoom/pan
@@ -448,7 +619,9 @@ export function createViewportController({
 
   if (typeof ResizeObserver !== 'undefined') {
     const ro = new ResizeObserver(() => {
-      if (document.body.classList.contains('has-file')) scheduleTransform(true);
+      if (document.body.classList.contains('has-file')) {
+        scheduleTransform({ clamp: true, measure: true });
+      }
     });
     ro.observe(splitView);
   }
@@ -461,34 +634,36 @@ export function createViewportController({
 
   function resetZoom() {
     resetView();
-    scheduleTransform(false);
+    scheduleTransform({ zoomChanged: true });
   }
 
   function stepZoom(f) {
-    zoom = Math.max(0.05, Math.min(20, zoom * f));
-    applyTransform();
+    const nextZoom = Math.max(0.05, Math.min(20, zoom * f));
+    if (nextZoom === zoom) return;
+    zoom = nextZoom;
+    scheduleTransform({ zoomChanged: true });
   }
 
   function clearAfter() {
-    paneTokens.set(afterEl, (paneTokens.get(afterEl) ?? 0) + 1);
-    paneWraps.delete(afterEl);
-    revokePaneUrls(afterEl);
-    afterEl.innerHTML = '';
+    const state = paneState.get(afterEl);
+    if (state) clearPaneState(state);
+    afterEl.replaceChildren();
   }
 
   function reset() {
+    dragGen++;
     if (rafId != null) {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
     pendingClamp = false;
-    paneTokens.set(beforeEl, (paneTokens.get(beforeEl) ?? 0) + 1);
-    paneTokens.set(afterEl, (paneTokens.get(afterEl) ?? 0) + 1);
-    paneWraps.clear();
-    revokePaneUrls(beforeEl);
-    revokePaneUrls(afterEl);
-    beforeEl.innerHTML = '';
-    afterEl.innerHTML = '';
+    pendingMeasure = false;
+    pendingZoom = false;
+    for (const state of paneState.values()) {
+      clearPaneState(state);
+    }
+    beforeEl.replaceChildren();
+    afterEl.replaceChildren();
     resetView();
     resetSplit();
     resetPanels();

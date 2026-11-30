@@ -82,4 +82,35 @@ describe('embedFontFaces', () => {
     const doc = new DOMParser().parseFromString(out, 'image/svg+xml');
     expect(doc.querySelector('parsererror')).toBeNull();
   });
+
+  it('embeds inside style body when opening <style> attributes contain a quoted >', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><style data-note="a>b">.a{fill:red}</style><text>Hi</text></svg>`;
+    const out = embedFontFaces(svg, [MOCK_FONT]);
+    expect(out).toMatch(
+      /<style data-note="a>b">@font-face\{font-family:'Inter';font-style:normal;font-weight:700;[^}]*\}\.a\{fill:red\}<\/style>/,
+    );
+    const doc = new DOMParser().parseFromString(out, 'image/svg+xml');
+    expect(doc.querySelector('parsererror')).toBeNull();
+  });
+
+  it('skips media="screen" <style> and inserts a separate unconditional <style>', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><style media="screen">.s{}</style><text>Hi</text></svg>`;
+    const out = embedFontFaces(svg, [MOCK_FONT]);
+    expect(out).toContain('<style media="screen">.s{}</style>');
+    expect(out).toMatch(/<svg[^>]*><style>@font-face\{.*?\}<\/style><style media="screen">/);
+  });
+
+  it('prefers cssWeight and cssStyle descriptors when provided', () => {
+    const aliasFont = {
+      ...MOCK_FONT,
+      family: 'Inter-Bold',
+      weight: 700,
+      style: 'normal',
+      cssWeight: 400,
+      cssStyle: 'oblique',
+    };
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><text>Hi</text></svg>`;
+    const out = embedFontFaces(svg, [aliasFont]);
+    expect(out).toContain("font-family:'Inter-Bold';font-style:oblique;font-weight:400;");
+  });
 });

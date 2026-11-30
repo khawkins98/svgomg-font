@@ -19,6 +19,10 @@ function abortError(signal) {
     : new DOMException('Aborted', 'AbortError');
 }
 
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortError(signal);
+}
+
 function awaitWithSignal(promise, signal) {
   if (!signal) return promise;
   if (signal.aborted) return Promise.reject(abortError(signal));
@@ -37,25 +41,151 @@ function awaitWithSignal(promise, signal) {
   });
 }
 
-/**
- * Run the SVG font-embedding pipeline cleanly outside DOM state.
- *
- * @param {string} svgText
- * @param {{embed: boolean, svgo: boolean, strip: boolean, subset: boolean}} opts
- * @param {{
- *   fontCache?: Map<string, Promise<object>>,
- *   userFonts?: Map<string, object>,
- *   resolveCdnFace?: (face: object, opts?: object) => Promise<object>,
- *   resolveLocalFonts?: (faces: Array<object>, opts?: object) => Promise<object>,
- *   allowLocalPrompt?: boolean,
- *   subsetFont?: ((font: object, codepoints: Set<number>) => Promise<object>) | null,
- *   optimizeSvg?: (svg: string) => Promise<string>,
- *   signal?: AbortSignal,
- *   onLog?: (level: string, msg: string) => void,
- *   analysis?: object | null,
- * }} [deps]
- * @returns {Promise<object>}
- */
+function isAlreadyEmbedded(alreadyEmbedded, face) {
+  if (alreadyEmbedded.has(faceKey(face))) return true;
+  if (face.weightExplicit) return false;
+  const parsed = parseFamily(face.family);
+  if (!parsed.weightExplicit && !parsed.italic) return false;
+  // Backward compatibility for legacy exports that wrote inferred weight/italic on PostScript aliases.
+  return alreadyEmbedded.has(
+    faceKey({
+      family: face.family,
+      weight: parsed.weightExplicit ? parsed.weight : face.weight,
+      style: parsed.italic ? 'italic' : face.style,
+    }),
+  );
+}
+
+function getCachedCdnPromise(fontCache, face, resolveCdnFace) {
+  const key = faceKey(face);
+  if (!fontCache.has(key)) {
+    // Do not bind caller AbortSignal to shared fontCache work so an aborted run
+    // cannot reject or poison another run sharing the same entry.
+    const p = Promise.resolve()
+      .then(() => resolveCdnFace(face))
+      .then((res) => {
+        if (!res || res.status === 'error' || res.status === 'aborted') fontCache.delete(key);
+        return res ?? { status: 'not_found' };
+      })
+      .catch((err) => {
+        fontCache.delete(key);
+        return { status: 'error', error: toError(err) };
+      });
+    fontCache.set(key, p);
+  }
+  return fontCache.get(key);
+}
+
+function logResolvedEntry({ face, status, font }, note) {
+  if (status === 'fontsource') {
+    const parsed = parseFamily(face.family);
+    const assumed = !font.weightExplicit && !face.weightExplicit && !font.italic && parsed.base === face.family;
+    const label = faceLabel(face, font, parsed);
+    note(
+      'ok',
+      `  ✓ ${label} (${font.bytes.toLocaleString()} bytes raw)${assumed ? ' · weight 400 assumed (add "-Bold" if you meant Bold)' : ''}`,
+      `✓ Fontsource: ${label} (${(font.bytes / 1024).toFixed(1)} KB)${assumed ? ' [weight assumed 400]' : ''}`,
+    );
+  } else if (status === 'local') {
+    const kb = Math.round(font.bytes / 1024);
+    const subNote = font.substituted ? ` · matched ${font.matchedStyle}` : '';
+    const label = faceLabel(face, font);
+    note(
+      'local',
+      `  ✓ ${label} — system (${font.cssFormat}, ${kb} KB${subNote})`,
+      `✓ Local font: ${label} (${font.cssFormat}, ${kb} KB, source: ${font.localFullName ?? 'system'})`,
+    );
+  } else if (status === 'upload') {
+    const label = faceLabel(face, font);
+    note('ok', `  ✓ ${label} — ${font.fileName}`, `✓ Uploaded: ${label} — ${font.fileName}`);
+  }
+}
+
+async function applySubsetting(resolvedEntries, codepoints, subsetFont, signal) {
+  let subsetter = subsetFont;
+  if (!subsetter && resolvedEntries.some((e) => !e.font.cssFormat || e.font.cssFormat === 'truetype')) {
+    ({ subsetFontIfPossible: subsetter } = await awaitWithSignal(import('./subsetFont.js'), signal));
+  }
+  if (!subsetter) return resolvedEntries.map((e) => e.font);
+  return awaitWithSignal(Promise.all(resolvedEntries.map((e) => subsetter(e.font, codepoints))), signal);
+}
+
+function summarizeEmbeddedFonts(resolvedEntries, finalFonts, subsetInfo, usedCodepoints, note) {
+  let origBytes = 0;
+  let subBytes = 0;
+  let b64Bytes = 0;
+  let anyDroppedLayout = false;
+
+  for (let i = 0; i < resolvedEntries.length; i++) {
+    const orig = resolvedEntries[i].font;
+    const sub = finalFonts[i];
+    origBytes += orig.bytes;
+    subBytes += sub.bytes;
+    b64Bytes += sub.base64.length;
+    if (sub.originalBytes != null) {
+      const droppedLayoutTables = Boolean(sub.droppedLayoutTables);
+      if (droppedLayoutTables) anyDroppedLayout = true;
+      subsetInfo.set(faceKey(resolvedEntries[i].face), {
+        subsetBytes: sub.bytes,
+        originalBytes: sub.originalBytes,
+        droppedLayoutTables,
+      });
+    }
+  }
+
+  if (subBytes < origBytes) {
+    const cpNote = usedCodepoints ? ` (${usedCodepoints} unique codepoints)` : '';
+    note('info', `  ✂ Subset: ${Math.round(origBytes / 1024)} KB → ${Math.round(subBytes / 1024)} KB${cpNote}`);
+  }
+  if (anyDroppedLayout) {
+    note(
+      'info',
+      '  ℹ Kerning/OpenType layout tables were omitted when subsetting (uncheck "Subset glyphs" to preserve).',
+      'ℹ Kerning/OpenType layout tables omitted when subsetting (uncheck "Subset glyphs" to preserve).',
+    );
+  }
+  if (finalFonts.length > 0) {
+    note(
+      'info',
+      `  📦 Embedded: ${Math.round(subBytes / 1024)} KB font · ~${Math.round(b64Bytes / 1024)} KB base64 payload in SVG`,
+      `📦 Embedded: ${Math.round(subBytes / 1024)} KB font · ~${Math.round(b64Bytes / 1024)} KB base64 payload`,
+    );
+  }
+}
+
+/** Apply optional SVGO optimization to a pre-SVGO pipeline result. */
+export async function finalizeSvgo(
+  baseResult,
+  { svgo = true, optimizeSvg = svgoPass, signal = null } = {},
+) {
+  if (!svgo) return { ...baseResult, svgoOk: false };
+  throwIfAborted(signal);
+  const baseBytes = baseResult.outputBytes ?? utf8ByteLength(baseResult.svg);
+  const baseLines = baseResult.lines ?? [];
+  try {
+    const optSvg = await awaitWithSignal(optimizeSvg(baseResult.svg), signal);
+    throwIfAborted(signal);
+    const outputBytes = utf8ByteLength(optSvg);
+    return {
+      ...baseResult,
+      svg: optSvg,
+      outputBytes,
+      svgoOk: true,
+      lines: [...baseLines, `SVGO: ${baseBytes.toLocaleString()} → ${outputBytes.toLocaleString()} bytes.`],
+    };
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      throw err?.name === 'AbortError' ? err : abortError(signal);
+    }
+    return {
+      ...baseResult,
+      svgoOk: false,
+      lines: [...baseLines, `SVGO failed: ${toError(err).message}`],
+    };
+  }
+}
+
+/** Run the SVG font-embedding pipeline cleanly outside DOM state. */
 export async function runPipeline(svgText, opts, deps = {}) {
   const {
     fontCache = new Map(),
@@ -68,11 +198,13 @@ export async function runPipeline(svgText, opts, deps = {}) {
     signal,
     onLog = () => {},
     analysis = null,
+    inputBytes = null,
   } = deps;
 
-  signal?.throwIfAborted();
+  throwIfAborted(signal);
 
   let out = svgText;
+  let knownBytes = inputBytes;
   const lines = [];
   let strippedBytes = 0;
   let noFontFound = false;
@@ -81,25 +213,25 @@ export async function runPipeline(svgText, opts, deps = {}) {
   let anyNetworkError = false;
   let embeddedCount = 0;
   let alreadyEmbeddedCount = 0;
-
+  let localStatus = null;
+  let ttcRejected = false;
   const faceResults = [];
   const missingFaces = [];
   const newlyResolvedLocal = new Map();
-  let localStatus = null;
-  let ttcRejected = false;
   const subsetInfo = new Map();
 
-  function note(level, lineText, consoleText = lineText) {
+  const note = (level, lineText, consoleText = lineText) => {
     lines.push(lineText);
     onLog(level, consoleText);
-  }
+  };
 
   if (opts.strip && (analysis ? analysis.hasDeprecatedFonts : /<font(?=[\s/>])/i.test(out))) {
-    const beforeBytes = utf8ByteLength(out);
+    const beforeBytes = knownBytes ?? utf8ByteLength(out);
     const stripped = stripDeprecatedSvgFonts(out);
     if (stripped !== out) {
       out = stripped;
-      strippedBytes = Math.max(0, beforeBytes - utf8ByteLength(out));
+      knownBytes = utf8ByteLength(out);
+      strippedBytes = Math.max(0, beforeBytes - knownBytes);
       lines.push(`Stripped deprecated <font> blocks (-${strippedBytes.toLocaleString()} bytes).`);
     }
   }
@@ -116,14 +248,13 @@ export async function runPipeline(svgText, opts, deps = {}) {
       const resolvedEntries = [];
 
       for (const face of requestedFaces) {
-        const key = faceKey(face);
-        if (alreadyEmbedded.has(key)) {
+        if (isAlreadyEmbedded(alreadyEmbedded, face)) {
           alreadyEmbeddedCount++;
           faceResults.push({ face, status: 'already-embedded' });
           lines.push(`  ✓ ${faceLabel(face)} — already embedded`);
           continue;
         }
-        const existingUserFont = userFonts.get(key);
+        const existingUserFont = userFonts.get(faceKey(face));
         if (existingUserFont) {
           resolvedEntries.push({
             face,
@@ -142,33 +273,11 @@ export async function runPipeline(svgText, opts, deps = {}) {
         );
 
         const cdnResults = await awaitWithSignal(
-          Promise.all(
-            cdnCandidates.map((face) => {
-              const key = faceKey(face);
-              if (!fontCache.has(key)) {
-                // Do not bind the caller's AbortSignal to shared fontCache work so an
-                // aborted run cannot reject/poison another run sharing the same entry.
-                const p = Promise.resolve()
-                  .then(() => resolveCdnFace(face))
-                  .then((res) => {
-                    // Only cache stable CDN hits or true 404 misses; evict transient errors / aborts.
-                    if (!res || res.status === 'error' || res.status === 'aborted') {
-                      fontCache.delete(key);
-                    }
-                    return res ?? { status: 'not_found' };
-                  })
-                  .catch((err) => {
-                    fontCache.delete(key);
-                    return { status: 'error', error: toError(err) };
-                  });
-                fontCache.set(key, p);
-              }
-              return fontCache.get(key);
-            }),
-          ),
+          Promise.all(cdnCandidates.map((face) => getCachedCdnPromise(fontCache, face, resolveCdnFace))),
           signal,
         );
-        signal?.throwIfAborted();
+        throwIfAborted(signal);
+        if (cdnResults.some((res) => res?.status === 'aborted')) throw abortError(signal);
 
         const unresolved = [];
         for (let i = 0; i < cdnCandidates.length; i++) {
@@ -194,16 +303,14 @@ export async function runPipeline(svgText, opts, deps = {}) {
           let localRes = { resolved: new Map(), status: null, ttcRejected: false };
           if (typeof resolveLocalFonts === 'function') {
             localRes = await awaitWithSignal(
-              resolveLocalFonts(
-                unresolved.map((u) => u.face),
-                { allowPrompt: allowLocalPrompt },
-              ),
+              resolveLocalFonts(unresolved.map((u) => u.face), { allowPrompt: allowLocalPrompt }),
               signal,
             );
             localStatus = localRes.status ?? null;
             ttcRejected = Boolean(localRes.ttcRejected);
           }
-          signal?.throwIfAborted();
+          throwIfAborted(signal);
+          if (localRes?.status === 'aborted') throw abortError(signal);
 
           for (const item of unresolved) {
             const key = faceKey(item.face);
@@ -217,167 +324,57 @@ export async function runPipeline(svgText, opts, deps = {}) {
               missingFaces.push({ ...item.face, reason: status, error: item.error });
               faceResults.push({ face: item.face, status, error: item.error });
               const label = faceLabel(item.face);
-              if (status === 'network-error') {
-                note(
-                  'err',
-                  `  ⚠ ${label} — CDN unreachable (${item.error?.message ?? 'network error'})`,
-                  `⚠ Network error: ${label} — ${item.error?.message ?? 'failed'}`,
-                );
-              } else {
-                note(
-                  'err',
-                  `  ✗ ${label} — not found`,
-                  `✗ Missing: ${label} — upload a font file to embed it`,
-                );
-              }
+              note(
+                'err',
+                status === 'network-error'
+                  ? `  ⚠ ${label} — CDN unreachable (${item.error?.message ?? 'network error'})`
+                  : `  ✗ ${label} — not found`,
+                status === 'network-error'
+                  ? `⚠ Network error: ${label} — ${item.error?.message ?? 'failed'}`
+                  : `✗ Missing: ${label} — upload a font file to embed it`,
+              );
             }
           }
         }
       }
 
       for (const entry of resolvedEntries) {
-        const { face, status, font } = entry;
         faceResults.push(entry);
-
-        if (status === 'fontsource') {
-          const parsedName = parseFamily(face.family);
-          const weightAssumed =
-            !font.weightExplicit &&
-            !face.weightExplicit &&
-            !font.italic &&
-            parsedName.base === face.family;
-          const weightNote = weightAssumed
-            ? ' · weight 400 assumed (add "-Bold" if you meant Bold)'
-            : '';
-          const label = faceLabel(face, font, parsedName);
-          note(
-            'ok',
-            `  ✓ ${label} (${font.bytes.toLocaleString()} bytes raw)${weightNote}`,
-            `✓ Fontsource: ${label} (${(font.bytes / 1024).toFixed(1)} KB)${weightAssumed ? ' [weight assumed 400]' : ''}`,
-          );
-        } else if (status === 'local') {
-          anyLocalFont = true;
-          const kb = Math.round(font.bytes / 1024);
-          const subNote = font.substituted ? ` · matched ${font.matchedStyle}` : '';
-          const label = faceLabel(face, font);
-          note(
-            'local',
-            `  ✓ ${label} — system (${font.cssFormat}, ${kb} KB${subNote})`,
-            `✓ Local font: ${label} (${font.cssFormat}, ${kb} KB, source: ${font.localFullName ?? 'system'})`,
-          );
-        } else if (status === 'upload') {
-          const label = faceLabel(face, font);
-          note(
-            'ok',
-            `  ✓ ${label} — ${font.fileName}`,
-            `✓ Uploaded: ${label} — ${font.fileName}`,
-          );
-        }
+        if (entry.status === 'local') anyLocalFont = true;
+        logResolvedEntry(entry, note);
       }
 
-      let finalFonts = resolvedEntries.map((e) => e.font);
       const codepoints = svgAnalysis.codepoints;
       const usedCodepointCount = codepoints?.size ?? 0;
+      const finalFonts =
+        opts.subset && resolvedEntries.length > 0 && usedCodepointCount > 0
+          ? await applySubsetting(resolvedEntries, codepoints, subsetFont, signal)
+          : resolvedEntries.map((e) => e.font);
+      throwIfAborted(signal);
 
-      if (opts.subset && resolvedEntries.length > 0 && usedCodepointCount > 0) {
-        let subsetter = subsetFont;
-        if (
-          !subsetter &&
-          resolvedEntries.some((e) => !e.font.cssFormat || e.font.cssFormat === 'truetype')
-        ) {
-          ({ subsetFontIfPossible: subsetter } = await awaitWithSignal(
-            import('./subsetFont.js'),
-            signal,
-          ));
-        }
-        if (subsetter) {
-          finalFonts = await awaitWithSignal(
-            Promise.all(resolvedEntries.map((e) => subsetter(e.font, codepoints))),
-            signal,
-          );
-        }
+      summarizeEmbeddedFonts(resolvedEntries, finalFonts, subsetInfo, usedCodepointCount, note);
+
+      const embeddableFonts = finalFonts.map((font, i) => ({
+        ...font,
+        cssWeight: resolvedEntries[i].face.weight,
+        cssStyle: resolvedEntries[i].face.style,
+      }));
+      const nextOut = embedFontFaces(out, embeddableFonts);
+      if (nextOut !== out) {
+        out = nextOut;
+        knownBytes = null;
       }
-      signal?.throwIfAborted();
-
-      let totalOriginalBytes = 0;
-      let totalSubsetBytes = 0;
-      let totalBase64Bytes = 0;
-      let anyDroppedLayout = false;
-      for (let i = 0; i < resolvedEntries.length; i++) {
-        const entry = resolvedEntries[i];
-        const orig = entry.font;
-        const sub = finalFonts[i];
-        totalOriginalBytes += orig.bytes;
-        totalSubsetBytes += sub.bytes;
-        totalBase64Bytes += sub.base64.length;
-        if (sub.originalBytes != null) {
-          const droppedLayoutTables = Boolean(sub.droppedLayoutTables);
-          if (droppedLayoutTables) anyDroppedLayout = true;
-          subsetInfo.set(faceKey(entry.face), {
-            subsetBytes: sub.bytes,
-            originalBytes: sub.originalBytes,
-            droppedLayoutTables,
-          });
-        }
-      }
-
-      if (totalSubsetBytes < totalOriginalBytes) {
-        const fromKb = Math.round(totalOriginalBytes / 1024);
-        const toKb = Math.round(totalSubsetBytes / 1024);
-        const cpNote = usedCodepointCount ? ` (${usedCodepointCount} unique codepoints)` : '';
-        note(
-          'info',
-          `  ✂ Subset: ${fromKb} KB → ${toKb} KB${cpNote}`,
-          `✂ Subset: ${fromKb} KB → ${toKb} KB${cpNote}`,
-        );
-      }
-
-      if (anyDroppedLayout) {
-        note(
-          'info',
-          '  ℹ Kerning/OpenType layout tables were omitted when subsetting (uncheck "Subset glyphs" to preserve).',
-          'ℹ Kerning/OpenType layout tables omitted when subsetting (uncheck "Subset glyphs" to preserve).',
-        );
-      }
-
-      if (finalFonts.length > 0) {
-        const finalKb = Math.round(totalSubsetBytes / 1024);
-        const b64Kb = Math.round(totalBase64Bytes / 1024);
-        note(
-          'info',
-          `  📦 Embedded: ${finalKb} KB font · ~${b64Kb} KB base64 payload in SVG`,
-          `📦 Embedded: ${finalKb} KB font · ~${b64Kb} KB base64 payload`,
-        );
-      }
-
-      out = embedFontFaces(out, finalFonts);
       embeddedCount = finalFonts.length;
     }
   }
 
-  const preSvgoSvg = out;
-  const preSvgoLines = [...lines];
-  const preSvgoBytes = utf8ByteLength(out);
-  let outputBytes = preSvgoBytes;
-
-  if (opts.svgo) {
-    try {
-      out = await awaitWithSignal(optimizeSvg(out), signal);
-      signal?.throwIfAborted();
-      outputBytes = utf8ByteLength(out);
-      lines.push(`SVGO: ${preSvgoBytes.toLocaleString()} → ${outputBytes.toLocaleString()} bytes.`);
-    } catch (err) {
-      if (err?.name === 'AbortError') throw err;
-      lines.push(`SVGO failed: ${toError(err).message}`);
-    }
-  }
-
-  return {
+  const preSvgoBytes = knownBytes ?? utf8ByteLength(out);
+  const baseResult = {
     svg: out,
-    preSvgoSvg,
-    preSvgoLines,
+    preSvgoSvg: out,
+    preSvgoLines: [...lines],
     preSvgoBytes,
-    outputBytes,
+    outputBytes: preSvgoBytes,
     strippedBytes,
     faces: faceResults,
     missingFaces,
@@ -393,4 +390,6 @@ export async function runPipeline(svgText, opts, deps = {}) {
     noFontFound,
     lines,
   };
+
+  return finalizeSvgo(baseResult, { svgo: opts.svgo, optimizeSvg, signal });
 }

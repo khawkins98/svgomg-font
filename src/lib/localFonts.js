@@ -120,7 +120,10 @@ export async function queryAndMatchLocalFonts(
     return { resolved: new Map(), status: 'unavailable' };
   }
 
-  if (!allowPrompt && typeof permissions?.query === 'function') {
+  if (!allowPrompt) {
+    if (typeof permissions?.query !== 'function') {
+      return { resolved: new Map(), status: 'prompt' };
+    }
     const perm = await permissions.query({ name: 'local-fonts' }).catch(() => null);
     if (perm?.state === 'denied') {
       return { resolved: new Map(), status: 'denied' };
@@ -145,6 +148,7 @@ export async function queryAndMatchLocalFonts(
 
   const resolved = new Map();
   let ttcRejected = false;
+  let readFailed = false;
 
   for (const face of faces) {
     const hit = matchLocalFont(face, localFontList);
@@ -160,6 +164,8 @@ export async function queryAndMatchLocalFonts(
     } catch (err) {
       if (/TrueType Collections/i.test(err?.message ?? '')) {
         ttcRejected = true;
+      } else {
+        readFailed = true;
       }
       // Skip un-embeddable face; manual upload remains available
     }
@@ -167,7 +173,7 @@ export async function queryAndMatchLocalFonts(
 
   return {
     resolved,
-    status: resolved.size > 0 ? 'found' : 'notfound',
+    status: resolved.size > 0 ? 'found' : readFailed && !ttcRejected ? 'error' : 'notfound',
     ttcRejected,
   };
 }

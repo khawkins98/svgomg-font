@@ -18,10 +18,10 @@ function xmlEscapeStyleText(s) {
 }
 
 function isUnconditionalMedia(attrs) {
-  const m = attrs.match(/\bmedia\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  const m = attrs.match(/(?:^|\s)media\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
   if (!m) return true;
   const val = (m[1] ?? m[2] ?? '').trim().toLowerCase();
-  return !val || val === 'all' || val === 'screen';
+  return !val || val === 'all';
 }
 
 function findCommentSpans(svgText) {
@@ -52,7 +52,12 @@ function findPostAtRuleOffset(cssText) {
     }
     const lowerHead = cssText.slice(i, i + 8).toLowerCase();
     if (lowerHead === '@charset' || lowerHead.startsWith('@import')) {
-      i = scanCssTopLevel(cssText, { start: i, stopChars: ';', trackParens: true }).nextIndex;
+      i = scanCssTopLevel(cssText, {
+        start: i,
+        stopChars: ';',
+        trackParens: true,
+        skipComments: true,
+      }).nextIndex;
       continue;
     }
     break;
@@ -64,7 +69,7 @@ function findPostAtRuleOffset(cssText) {
  * Embed @font-face rules for `fonts` into `svgText`.
  *
  * @param {string} svgText
- * @param {Array<{family: string, weight: number, style?: string, italic?: boolean, mimeType?: string, cssFormat?: string, base64: string}>} fonts
+ * @param {Array<{family: string, weight: number, style?: string, italic?: boolean, cssWeight?: number, cssStyle?: string, mimeType?: string, cssFormat?: string, base64: string}>} fonts
  * @returns {string}
  */
 export function embedFontFaces(svgText, fonts) {
@@ -72,10 +77,11 @@ export function embedFontFaces(svgText, fonts) {
 
   const rules = fonts
     .map((f) => {
-      const fontStyle = f.style ?? (f.italic ? 'italic' : 'normal');
+      const fontStyle = f.cssStyle ?? f.style ?? (f.italic ? 'italic' : 'normal');
+      const fontWeight = f.cssWeight ?? f.weight;
       const mime = f.mimeType ?? 'font/woff2';
       const fmt = f.cssFormat ?? 'woff2';
-      return `@font-face{font-family:'${cssEscape(f.family)}';font-style:${fontStyle};font-weight:${f.weight};src:url(data:${mime};base64,${f.base64}) format('${fmt}');}`;
+      return `@font-face{font-family:'${cssEscape(f.family)}';font-style:${fontStyle};font-weight:${fontWeight};src:url(data:${mime};base64,${f.base64}) format('${fmt}');}`;
     })
     .join('');
 
@@ -93,7 +99,7 @@ export function embedFontFaces(svgText, fonts) {
   }
 
   if (styleMatch) {
-    const openEnd = styleMatch.index + styleMatch[0].indexOf('>') + 1;
+    const openEnd = styleMatch.index + 7 + styleMatch[1].length;
     const body = styleMatch[2];
     const cdataLead = body.match(/^(\s*<!\[CDATA\[)/);
     if (cdataLead) {
