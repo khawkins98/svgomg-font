@@ -12,18 +12,7 @@
  */
 
 import { base64ToBytes, bytesToBase64 } from './base64.js';
-
-function parseXmlDocSafe(svgText) {
-  const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
-  if (!doc.querySelector('parsererror')) return doc;
-  if (/<!\[CDATA\[/.test(svgText)) {
-    const normalized = svgText.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_, inner) =>
-      inner.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
-    );
-    return new DOMParser().parseFromString(normalized, 'image/svg+xml');
-  }
-  return doc;
-}
+import { parseXmlDocSafe } from './parseSvg.js';
 
 /**
  * Extract all Unicode codepoints used in text-bearing SVG elements, plus

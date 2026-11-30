@@ -17,7 +17,6 @@ const els = {
   closeBtn: $('#close-btn'),
   splitView: $('#split-view'),
   splitHandle: $('#split-handle'),
-  beforePane: $('#before-pane'),
   samples: $('#samples'),
   optEmbed: $('#opt-embed'),
   optSvgo: $('#opt-svgo'),

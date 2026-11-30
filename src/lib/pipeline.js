@@ -62,7 +62,6 @@ export async function runPipeline(svgText, opts, deps = {}) {
   let anyNetworkError = false;
   let embeddedCount = 0;
   let alreadyEmbeddedCount = 0;
-  let svgoError = null;
 
   const faceResults = [];
   const missingFaces = [];
@@ -70,10 +69,6 @@ export async function runPipeline(svgText, opts, deps = {}) {
   let localStatus = null;
   let ttcRejected = false;
   const subsetInfo = new Map();
-  let totalOriginalBytes = 0;
-  let totalSubsetBytes = 0;
-  let totalBase64Bytes = 0;
-  let usedCodepointCount = 0;
 
   if (opts.strip && hasDeprecatedSvgFonts(out)) {
     const beforeBytes = utf8ByteLength(out);
@@ -261,7 +256,7 @@ export async function runPipeline(svgText, opts, deps = {}) {
       }
 
       const usedCodepoints = opts.subset && fontsToEmbed.length > 0 ? extractUsedCodepoints(out) : null;
-      usedCodepointCount = usedCodepoints?.size ?? 0;
+      const usedCodepointCount = usedCodepoints?.size ?? 0;
 
       const finalFonts =
         opts.subset && usedCodepoints
@@ -272,6 +267,9 @@ export async function runPipeline(svgText, opts, deps = {}) {
         throw new DOMException('Aborted', 'AbortError');
       }
 
+      let totalOriginalBytes = 0;
+      let totalSubsetBytes = 0;
+      let totalBase64Bytes = 0;
       for (let i = 0; i < fontsToEmbed.length; i++) {
         const orig = fontsToEmbed[i];
         const sub = finalFonts[i];
@@ -317,8 +315,8 @@ export async function runPipeline(svgText, opts, deps = {}) {
       lines.push(`SVGO: ${beforeBytes.toLocaleString()} → ${utf8ByteLength(out).toLocaleString()} bytes.`);
     } catch (err) {
       if (err?.name === 'AbortError') throw err;
-      svgoError = err instanceof Error ? err.message : String(err);
-      lines.push(`SVGO failed: ${svgoError}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      lines.push(`SVGO failed: ${msg}`);
     }
   }
 
@@ -331,17 +329,12 @@ export async function runPipeline(svgText, opts, deps = {}) {
     localStatus,
     ttcRejected,
     subsetInfo,
-    totalOriginalBytes,
-    totalSubsetBytes,
-    totalBase64Bytes,
-    usedCodepointCount,
     embeddedCount,
     alreadyEmbeddedCount,
     anyMissing,
     anyLocalFont,
     anyNetworkError,
     noFontFound,
-    svgoError,
     lines,
   };
 }

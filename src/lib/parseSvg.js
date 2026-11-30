@@ -87,7 +87,7 @@ function truncateAtBoundary(raw) {
  * @param {string} raw
  * @returns {string[]}
  */
-export function parseFamilyList(raw) {
+function parseFamilyList(raw) {
   if (!raw) return [];
   const decoded = decodeXmlEntities(String(raw));
   const bounded = truncateAtBoundary(decoded).replace(/\s*!important\s*$/i, '').trim();
@@ -371,7 +371,7 @@ function selectorSpecificity(sel) {
   return ids * 10000 + classesAttrs * 100 + tags;
 }
 
-function parseXmlDocSafe(svgText) {
+export function parseXmlDocSafe(svgText) {
   const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
   if (!doc.querySelector('parsererror')) return doc;
   if (/<!\[CDATA\[/.test(svgText)) {

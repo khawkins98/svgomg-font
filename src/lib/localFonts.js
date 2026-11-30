@@ -106,7 +106,6 @@ export function matchLocalFont(face, localFontList) {
  * @returns {Promise<{
  *   resolved: Map<string, object>,
  *   status: 'unavailable'|'prompt'|'denied'|'error'|'notfound'|'found',
- *   totalLocalFonts?: number,
  *   ttcRejected?: boolean,
  * }>}
  */
@@ -160,7 +159,6 @@ export async function queryAndMatchLocalFonts(
       fontObj.localFullName = hit.match.fullName;
       fontObj.substituted = hit.substituted;
       fontObj.matchedStyle = hit.matchedStyle;
-      fontObj.matchedBy = hit.matchedBy;
       resolved.set(faceKey(face), fontObj);
     } catch (err) {
       if (/TrueType Collections/i.test(err?.message ?? '')) {
@@ -173,7 +171,6 @@ export async function queryAndMatchLocalFonts(
   return {
     resolved,
     status: resolved.size > 0 ? 'found' : 'notfound',
-    totalLocalFonts: localFontList.length,
     ttcRejected,
   };
 }

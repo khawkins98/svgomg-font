@@ -24,7 +24,7 @@ export const WEIGHT_MAP = {
 /**
  * Supported binary font file magic headers.
  */
-export const FONT_SIGS = {
+const FONT_SIGS = {
   woff2:    { magic: [0x77, 0x4f, 0x46, 0x32], mime: 'font/woff2',    css: 'woff2' },
   woff:     { magic: [0x77, 0x4f, 0x46, 0x46], mime: 'font/woff',     css: 'woff' },
   otf:      { magic: [0x4f, 0x54, 0x54, 0x4f], mime: 'font/opentype', css: 'opentype' },
@@ -35,7 +35,7 @@ export const FONT_SIGS = {
 /**
  * TrueType Collection ("ttcf") magic header bytes.
  */
-export const TTC_MAGIC = [0x74, 0x74, 0x63, 0x66];
+const TTC_MAGIC = [0x74, 0x74, 0x63, 0x66];
 
 function stripCssImportant(raw) {
   return String(raw ?? '').replace(/\s*!important\s*$/i, '').trim();
@@ -87,7 +87,7 @@ export function faceKey(face) {
  * @param {Uint8Array} buf
  * @returns {boolean}
  */
-export function isTtcCollection(buf) {
+function isTtcCollection(buf) {
   return buf.length >= 4 && TTC_MAGIC.every((b, i) => buf[i] === b);
 }
 
@@ -97,7 +97,7 @@ export function isTtcCollection(buf) {
  * @param {Uint8Array} buf
  * @returns {{mimeType: string, cssFormat: string} | null}
  */
-export function detectFontFormat(buf) {
+function detectFontFormat(buf) {
   if (buf.length < 4) return null;
   for (const sig of Object.values(FONT_SIGS)) {
     if (sig.magic.every((b, i) => buf[i] === b)) {

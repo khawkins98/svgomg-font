@@ -14,7 +14,7 @@ const PANEL_MIN_H = 60;
  * @param {string} svgText
  * @returns {{width: number|null, height: number|null}}
  */
-export function getNaturalSvgDimensions(svgText) {
+function getNaturalSvgDimensions(svgText) {
   if (typeof DOMParser === 'undefined') return { width: null, height: null };
   const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
   const svgEl = doc.documentElement;
@@ -91,7 +91,6 @@ export function createViewportController({
       const dw = iw * fit * zoom;
       const dh = ih * fit * zoom;
 
-      wrap.style.transform = '';
       child.style.display = 'block';
       child.style.position = 'absolute';
       child.style.maxWidth = 'none';
