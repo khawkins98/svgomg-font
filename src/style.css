@@ -261,7 +261,7 @@ body:not(.has-file) .file-button--ghost {
 body:not(.has-file) .file-button--ghost:hover { background: rgba(0,0,0,.2); }
 
 .dropzone-actions { display: flex; gap: .6rem; flex-wrap: wrap; justify-content: center; }
-.dropzone-hint { font-size: .78rem; color: rgba(255,255,255,.5); margin: .5rem 0 0; white-space: nowrap; }
+.dropzone-hint { font-size: .78rem; color: rgba(255,255,255,.88); margin: .5rem 0 0; white-space: nowrap; }
 /* Same fix as .file-button: darker chip on purple keeps 4.5:1. */
 .dropzone-hint kbd { font-family: inherit; background: rgba(0,0,0,.28); border-radius: 3px; padding: .1em .35em; font-size: .85em; }
 .dropzone-error { font-size: .8rem; color: #fbbf24; margin: .4rem 0 0; }
@@ -366,19 +366,19 @@ body.has-file .split-view:active { cursor: grabbing; }
   height: 100%;
   overflow: hidden;
 }
-/* img fallback — stays constrained to frame, CSS transform scales it */
-.zoom-wrap img { max-width: 100%; max-height: 100%; object-fit: contain; pointer-events: none; user-select: none; display: block; }
-/* inline svg — positioned absolutely with explicit px width/height set by JS, never transform-scaled */
-.zoom-wrap > svg { pointer-events: none; user-select: none; }
-/* Soft elevation so a white SVG on the dark checkered canvas reads as a
-   floating document card rather than a bleeding rectangle. Uses
-   box-shadow rather than filter: drop-shadow — box-shadow is composited
-   on the GPU with no per-pixel work, so it stays cheap during pan/zoom
-   even on multi-hundred-KB samples. Both <img> and inline <svg> have
-   explicit width/height set by JS, so the shadow renders around a real
-   rectangle. */
-.zoom-wrap img,
-.zoom-wrap > svg {
+/* Preview images are sized and positioned in JS via explicit px width/height
+   so zoomed SVGs stay crisp vectors without CSS transform scaling. */
+.zoom-wrap img {
+  position: absolute;
+  display: block;
+  max-width: none;
+  max-height: none;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  /* Soft elevation so a white SVG on the dark checkered canvas reads as a
+     floating document card rather than a bleeding rectangle. Uses box-shadow
+     instead of filter: drop-shadow for GPU-composited pan/zoom. */
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
 }
 .frame:empty::after {
@@ -653,7 +653,7 @@ body.has-file #close-btn { display: flex; }
   border-radius: 6px;
 }
 .upload-drag-hint {
-  opacity: .4;
+  color: var(--dark-text-dim);
   font-size: 0.7rem;
   margin-left: .4rem;
   white-space: nowrap;
@@ -668,7 +668,8 @@ body.has-file #close-btn { display: flex; }
 .upload-face-label .face-ok { color: #4ade80; }
 .upload-face-label .face-miss { color: #fbbf24; }
 .upload-face-label .face-local { color: #fbbf24; }
-.upload-face-label .face-local-note { opacity: .55; font-size: .7em; }
+.upload-face-label .face-local-note,
+.upload-face-label .face-upload-meta { color: var(--dark-text-dim); font-size: .75em; }
 .upload-face-btn {
   flex-shrink: 0;
   padding: .18rem .55rem;
@@ -687,8 +688,8 @@ body.has-file #close-btn { display: flex; }
   flex-shrink: 0;
   padding: .18rem .4rem;
   background: transparent;
-  color: rgba(255,255,255,.35);
-  border: 1px solid rgba(255,255,255,.15);
+  color: var(--dark-text-dim);
+  border: 1px solid rgba(255,255,255,.22);
   border-radius: 4px;
   font-size: .7rem;
   font-family: inherit;
@@ -832,6 +833,8 @@ body.has-file #close-btn { display: flex; }
   line-height: 1.4;
   transition: color .15s;
 }
+.detect-local-note--prompt { color: #fcd34d; }
+.detect-local-note--err { color: #f87171; }
 
 .hud-download {
   width: 100%;
@@ -881,7 +884,7 @@ body.has-file #close-btn { display: flex; }
   font-weight: 600;
   letter-spacing: .06em;
   text-transform: uppercase;
-  color: rgba(255,255,255,.45);
+  color: var(--dark-text-dim);
 }
 .hud-right label {
   display: flex;
@@ -917,11 +920,15 @@ body.has-file #close-btn { display: flex; }
 }
 
 button:focus-visible,
-.file-button:focus-visible {
+.file-button:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+[tabindex="0"]:focus-visible {
   outline: 2.5px solid var(--accent);
   outline-offset: 2px;
 }
-input[type="checkbox"]:focus-visible {
+input[type="checkbox"]:focus-visible,
+input[type="color"]:focus-visible {
   outline: 2.5px solid var(--accent);
   outline-offset: 1px;
 }
@@ -954,6 +961,8 @@ input[type="checkbox"]:focus-visible {
   padding: 2rem 2.25rem 2.25rem;
   max-width: 560px;
   width: calc(100vw - 3rem);
+  max-height: 90vh;
+  overflow-y: auto;
   background: var(--card);
   color: var(--fg);
   box-shadow: 0 24px 80px rgba(0,0,0,.35);
@@ -1264,21 +1273,22 @@ body.has-file .wave-features-top { display: none; }
   .upload-strip { padding-bottom: 12vw; clip-path: polygon(0 0, 100% 0, 100% calc(100% - 18vw), 0 100%); }
   .dropzone { width: min(320px, 88%); }
 
-  /* Viewer HUDs: on mobile, options panel moves to top-right so both panels
-     don't collide at the bottom. */
+  /* Viewer HUDs: on mobile, options panel sits below top pane badges so it
+     never collides with labels or the bottom HUD. */
   .hud-right {
     bottom: auto;
-    top: 1.5rem;
-    right: 1rem;
+    top: 4.75rem;
+    right: .75rem;
     left: auto;
-    max-width: calc(100vw - 5.5rem); /* avoid overlapping the close button */
+    max-width: calc(100vw - 1.5rem);
   }
   .hud-left {
-    bottom: 1rem;
+    bottom: .75rem;
     left: .75rem;
     right: .75rem;
     min-width: unset;
     max-width: unset;
+    max-height: 45vh;
   }
 
   /* About dialog */
@@ -1337,4 +1347,3 @@ footer a { color: var(--accent); }
 .skip-link:focus { top: 0; }
 
 .hud-opts-fieldset { border: none; padding: 0; margin: 0; }
-.hud-opts-fieldset .hud-opts-title { /* same visual as existing .hud-opts-title */ }
