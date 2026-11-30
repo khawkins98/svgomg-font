@@ -3,6 +3,8 @@
  * Font objects may come from Fontsource or local/uploaded files.
  */
 
+import { scanCssTopLevel } from './parseSvg.js';
+
 function cssEscape(s) {
   return String(s)
     .replace(/\\/g, '\\\\')
@@ -50,30 +52,7 @@ function findPostAtRuleOffset(cssText) {
     }
     const lowerHead = cssText.slice(i, i + 8).toLowerCase();
     if (lowerHead === '@charset' || lowerHead.startsWith('@import')) {
-      let quote = null;
-      let paren = 0;
-      let j = i;
-      while (j < cssText.length) {
-        const ch = cssText[j];
-        if (quote) {
-          if (ch === '\\') {
-            j += 2;
-            continue;
-          }
-          if (ch === quote) quote = null;
-        } else if (ch === '"' || ch === "'") {
-          quote = ch;
-        } else if (ch === '(') {
-          paren++;
-        } else if (ch === ')' && paren > 0) {
-          paren--;
-        } else if (ch === ';' && paren === 0) {
-          j++;
-          break;
-        }
-        j++;
-      }
-      i = j;
+      i = scanCssTopLevel(cssText, { start: i, stopChars: ';', trackParens: true }).nextIndex;
       continue;
     }
     break;
@@ -103,7 +82,8 @@ export function embedFontFaces(svgText, fonts) {
   const commentSpans = findCommentSpans(svgText);
 
   // 1. Existing paired <style>...</style> with unconditional media
-  const pairedRe = /<style\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/style>/gi;
+  const pairedRe =
+    /<style\b((?:[^>"'/]|\/(?!\s*>)|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/style>/gi;
   let styleMatch = null;
   for (const m of svgText.matchAll(pairedRe)) {
     if (!isInSpans(m.index, commentSpans) && isUnconditionalMedia(m[1])) {

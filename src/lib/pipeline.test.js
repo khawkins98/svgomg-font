@@ -205,4 +205,69 @@ describe('runPipeline across bundled samples', () => {
     expect(retry.anyNetworkError).toBe(false);
     expect(retry.embeddedCount).toBe(1);
   });
+
+  it('does not poison shared fontCache when an aborted run races with a new run (P0-1)', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><text font-family="Inter">Hi</text></svg>`;
+    const fontCache = new Map();
+    let resolveDeferred;
+    const resolveCdnFace = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveDeferred = resolve;
+        }),
+    );
+
+    const acA = new AbortController();
+    const acB = new AbortController();
+
+    const runA = runPipeline(
+      svg,
+      { embed: true, svgo: false, strip: false, subset: false },
+      { fontCache, signal: acA.signal, resolveCdnFace },
+    ).catch((err) => ({ rejected: err }));
+
+    acA.abort();
+    const runB = runPipeline(
+      svg,
+      { embed: true, svgo: false, strip: false, subset: false },
+      { fontCache, signal: acB.signal, resolveCdnFace },
+    );
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(resolveCdnFace).toHaveBeenCalledTimes(1);
+
+    resolveDeferred({
+      status: 'ok',
+      font: makeStubFont({ family: 'Inter', weight: 400, style: 'normal' }),
+    });
+
+    const settledA = await runA;
+    expect(settledA.rejected?.name).toBe('AbortError');
+
+    const resB = await runB;
+    expect(resB.anyNetworkError).toBe(false);
+    expect(resB.embeddedCount).toBe(1);
+    expect(resolveCdnFace).toHaveBeenCalledTimes(1);
+  });
+
+  it('exposes preSvgoSvg, preSvgoLines, preSvgoBytes, and outputBytes', async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><text font-family="Inter">Hi</text></svg>`;
+    const res = await runPipeline(
+      svg,
+      { embed: true, svgo: true, strip: false, subset: false },
+      {
+        resolveCdnFace: async (face) => ({ status: 'ok', font: makeStubFont(face) }),
+        optimizeSvg: async (s) => s.replace('>Hi<', '>H<'),
+      },
+    );
+
+    expect(res.preSvgoSvg).toContain('@font-face');
+    expect(res.preSvgoSvg).toContain('>Hi<');
+    expect(res.svg).toContain('>H<');
+    expect(res.preSvgoBytes).toBe(new TextEncoder().encode(res.preSvgoSvg).byteLength);
+    expect(res.outputBytes).toBe(new TextEncoder().encode(res.svg).byteLength);
+    expect(res.outputBytes).toBeLessThan(res.preSvgoBytes);
+    expect(res.preSvgoLines.length).toBeLessThan(res.lines.length);
+  });
 });

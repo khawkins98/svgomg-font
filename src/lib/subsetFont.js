@@ -12,7 +12,7 @@
  */
 
 import { base64ToBytes, bytesToBase64 } from './base64.js';
-import { parseXmlDocSafe } from './parseSvg.js';
+import { extractUsedCodepointsFromDoc, parseXmlDocSafe } from './parseSvg.js';
 
 /**
  * Extract all Unicode codepoints used in text-bearing SVG elements, plus
@@ -24,24 +24,12 @@ import { parseXmlDocSafe } from './parseSvg.js';
  * @returns {Set<number> | null}
  */
 export function extractUsedCodepoints(svgText) {
+  if (typeof svgText !== 'string' || typeof DOMParser === 'undefined') return null;
   const doc = parseXmlDocSafe(svgText);
-  if (doc.querySelector('parsererror') || doc.documentElement?.localName !== 'svg') {
+  if (!doc || doc.querySelector('parsererror') || doc.documentElement?.localName !== 'svg') {
     return null;
   }
-
-  const chars = new Set();
-
-  for (const el of doc.querySelectorAll('text, tspan, textPath, title, desc')) {
-    for (const ch of el.textContent) {
-      chars.add(ch.codePointAt(0));
-    }
-  }
-
-  // Always keep Basic Latin so the font is usable even if the SVG text
-  // content is dynamically replaced or partially mis-parsed.
-  for (let cp = 0x20; cp <= 0x7e; cp++) chars.add(cp);
-
-  return chars;
+  return extractUsedCodepointsFromDoc(doc, /text-transform|small-caps/i.test(svgText));
 }
 
 function isUncompressedTtf(buf) {
@@ -106,8 +94,8 @@ function groupContiguous(entries) {
 
 function encodeCmapFormat4(bmpEntries) {
   const segments = groupContiguous(bmpEntries);
-  // Mandatory sentinel segment (0xFFFF -> gid 0)
-  segments.push({ startCode: 0xffff, endCode: 0xffff, startGid: 1 });
+  // Mandatory sentinel segment (0xFFFF -> gid 0, so idDelta = (0 - 0xFFFF) & 0xFFFF = 1)
+  segments.push({ startCode: 0xffff, endCode: 0xffff, startGid: 0 });
 
   const segCount = segments.length;
   const length = 16 + segCount * 8;
@@ -308,21 +296,9 @@ function validateSubsetFont(fontkitCreate, bytes, cpToGid) {
   return true;
 }
 
-/**
- * Attempt to subset `fontObj` to only the given Unicode `codepoints`.
- *
- * Returns a *new* fontObj with updated `base64`, `bytes`, `mimeType`, and
- * `cssFormat`. If subsetting is inapplicable (WOFF2/OTF/CFF/variable), fails,
- * increases size, or fails standalone OpenType validation, returns the original
- * `fontObj` unchanged.
- *
- * @param {object} fontObj
- * @param {Set<number> | null} codepoints
- * @returns {Promise<object>}
- */
-export async function subsetFontIfPossible(fontObj, codepoints) {
-  if (!codepoints || codepoints.size === 0) return fontObj;
+const subsetCache = new WeakMap();
 
+async function runSubset(fontObj, codepoints) {
   try {
     const fontBuffer = base64ToBytes(fontObj.base64);
     if (!isUncompressedTtf(fontBuffer)) {
@@ -373,6 +349,11 @@ export async function subsetFontIfPossible(fontObj, codepoints) {
     subsetTables.set('name', origName);
     subsetTables.set('OS/2', patchOs2CharRange(origOs2, cpToGid));
     subsetTables.set('post', buildPostV3Table(origTables.get('post')));
+    const origGasp = origTables.get('gasp');
+    if (origGasp) subsetTables.set('gasp', origGasp);
+
+    const droppedLayoutTables =
+      origTables.has('GPOS') || origTables.has('GSUB') || origTables.has('kern');
 
     const repacked = packSfnt(subsetTables);
     if (repacked.length >= fontObj.bytes) return fontObj;
@@ -385,9 +366,43 @@ export async function subsetFontIfPossible(fontObj, codepoints) {
       mimeType: 'font/truetype',
       cssFormat: 'truetype',
       originalBytes: fontObj.bytes,
+      droppedLayoutTables,
     };
   } catch (e) {
     console.warn('[svgomg-font] subsetting failed, using full font:', e.message);
     return fontObj;
   }
+}
+
+/**
+ * Attempt to subset `fontObj` to only the given Unicode `codepoints`.
+ *
+ * Returns a *new* fontObj with updated `base64`, `bytes`, `mimeType`,
+ * `cssFormat`, and `droppedLayoutTables`. If subsetting is inapplicable
+ * (WOFF2/OTF/CFF/variable), fails, increases size, or fails standalone OpenType
+ * validation, returns the original `fontObj` unchanged. Results are cached per
+ * `(fontObj, codepoints)` reference in a WeakMap.
+ *
+ * @param {object} fontObj
+ * @param {Set<number> | null} codepoints
+ * @returns {Promise<object>}
+ */
+export function subsetFontIfPossible(fontObj, codepoints) {
+  if (
+    !fontObj ||
+    !codepoints ||
+    codepoints.size === 0 ||
+    (fontObj.cssFormat && fontObj.cssFormat !== 'truetype')
+  ) {
+    return Promise.resolve(fontObj);
+  }
+
+  const cached = subsetCache.get(fontObj);
+  if (cached?.codepoints === codepoints) {
+    return cached.promise;
+  }
+
+  const promise = runSubset(fontObj, codepoints);
+  subsetCache.set(fontObj, { codepoints, promise });
+  return promise;
 }

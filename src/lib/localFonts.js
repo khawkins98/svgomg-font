@@ -1,5 +1,8 @@
 import { parseFamily, normalizePostScriptName } from './fetchFont.js';
-import { bufferToFontObject, faceKey, normalizeWeight } from './fontUtils.js';
+import { bufferToFontObject, faceKey, normalizeWeight, WEIGHT_MAP } from './fontUtils.js';
+
+// Longest-first ensures compound tokens (extralight, semibold, ...) match before light/bold.
+const WEIGHT_ENTRIES = Object.entries(WEIGHT_MAP).sort((a, b) => b[0].length - a[0].length);
 
 /**
  * Parse a Local Font Access API `.style` descriptor (e.g. "Bold", "Semi-Bold Italic",
@@ -13,31 +16,25 @@ export function parseLocalFontStyle(styleStr) {
   const isItalic = s.includes('italic') || s.includes('oblique');
   const compact = s.replace(/[-_\s]+/g, '');
 
-  let weight = 400;
-  if (compact.includes('extralight') || compact.includes('ultralight')) weight = 200;
-  else if (compact.includes('thin')) weight = 100;
-  else if (compact.includes('light')) weight = 300;
-  else if (compact.includes('medium')) weight = 500;
-  else if (compact.includes('semibold') || compact.includes('demibold')) weight = 600;
-  else if (compact.includes('extrabold') || compact.includes('ultrabold')) weight = 800;
-  else if (compact.includes('black') || compact.includes('heavy')) weight = 900;
-  else if (compact.includes('bold')) weight = 700;
-  else if (/^\d+$/.test(compact)) weight = normalizeWeight(compact);
+  const hit = WEIGHT_ENTRIES.find(([k]) => compact.includes(k));
+  const weight = hit ? hit[1] : /^\d+$/.test(compact) ? normalizeWeight(compact) : 400;
 
   return { weight, style: isItalic ? 'italic' : 'normal' };
 }
 
 function pickBestVariant(candidates, effectiveWeight, effectiveStyle) {
-  const exact = candidates.find((f) => {
-    const p = parseLocalFontStyle(f.style);
-    return p.weight === effectiveWeight && p.style === effectiveStyle;
-  });
-  if (exact) return { match: exact, substituted: false };
+  const parsedCandidates = candidates.map((font) => ({
+    font,
+    parsed: parseLocalFontStyle(font.style),
+  }));
 
-  const weightHit = candidates.find(
-    (f) => parseLocalFontStyle(f.style).weight === effectiveWeight,
+  const exact = parsedCandidates.find(
+    ({ parsed }) => parsed.weight === effectiveWeight && parsed.style === effectiveStyle,
   );
-  if (weightHit) return { match: weightHit, substituted: true };
+  if (exact) return { match: exact.font, substituted: false };
+
+  const weightHit = parsedCandidates.find(({ parsed }) => parsed.weight === effectiveWeight);
+  if (weightHit) return { match: weightHit.font, substituted: true };
 
   return { match: candidates[0], substituted: true };
 }

@@ -3,40 +3,11 @@
  * Before and After panes, synchronized zoom/pan, split handle, and clamped
  * draggable/resizable HUD panels.
  */
+import { extractSvgDimensions } from '../lib/parseSvg.js';
 
 const PANEL_MARGIN = 8;
 const PANEL_MIN_W = 200;
 const PANEL_MIN_H = 60;
-
-/**
- * Parse intrinsic SVG dimensions from viewBox or non-percentage width/height attrs.
- *
- * @param {string} svgText
- * @returns {{width: number|null, height: number|null}}
- */
-function getNaturalSvgDimensions(svgText) {
-  if (typeof DOMParser === 'undefined') return { width: null, height: null };
-  const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
-  const svgEl = doc.documentElement;
-  if (!svgEl || svgEl.localName !== 'svg') return { width: null, height: null };
-
-  const vb = svgEl.viewBox?.baseVal;
-  if (vb?.width && vb?.height) {
-    return { width: vb.width, height: vb.height };
-  }
-
-  const wRaw = svgEl.getAttribute('width')?.trim() ?? '';
-  const hRaw = svgEl.getAttribute('height')?.trim() ?? '';
-  if (wRaw && hRaw && !wRaw.endsWith('%') && !hRaw.endsWith('%')) {
-    const wa = parseFloat(wRaw);
-    const ha = parseFloat(hRaw);
-    if (wa > 0 && ha > 0 && wa < 1e5 && ha < 1e5) {
-      return { width: wa, height: ha };
-    }
-  }
-
-  return { width: null, height: null };
-}
 
 /**
  * Create the preview viewport controller.
@@ -60,7 +31,13 @@ export function createViewportController({
   let panX = 0;
   let panY = 0;
   let rafId = null;
+  let pendingClamp = false;
 
+  const paneWraps = new Map();
+  const paneTokens = new Map([
+    [beforeEl, 0],
+    [afterEl, 0],
+  ]);
   const activeUrls = new Map([
     [beforeEl, new Set()],
     [afterEl, new Set()],
@@ -77,24 +54,24 @@ export function createViewportController({
 
   function applyTransform() {
     if (!document.body.classList.contains('has-file')) return;
-    const wraps = splitView.querySelectorAll('.zoom-wrap');
-    for (const wrap of wraps) {
+    // Pass 1: batch layout reads before any style writes to avoid interleaved reflows.
+    const measurements = [];
+    for (const wrap of paneWraps.values()) {
       const child = wrap.firstElementChild;
       if (!child) continue;
       const fw = wrap.clientWidth;
       const fh = wrap.clientHeight;
       if (!fw || !fh) continue;
-
+      measurements.push({ wrap, child, fw, fh });
+    }
+    // Pass 2: write only the 4 dynamic box geometry properties (static positioning lives in CSS).
+    for (const { wrap, child, fw, fh } of measurements) {
       const iw = parseFloat(wrap.dataset.svgW) || fw;
       const ih = parseFloat(wrap.dataset.svgH) || fh;
       const fit = Math.min(fw / iw, fh / ih);
       const dw = iw * fit * zoom;
       const dh = ih * fit * zoom;
 
-      child.style.display = 'block';
-      child.style.position = 'absolute';
-      child.style.maxWidth = 'none';
-      child.style.maxHeight = 'none';
       child.style.width = `${dw}px`;
       child.style.height = `${dh}px`;
       child.style.left = `${fw / 2 - dw / 2 + panX}px`;
@@ -102,25 +79,28 @@ export function createViewportController({
     }
   }
 
-  function scheduleTransform() {
+  function scheduleTransform(shouldClamp = false) {
+    pendingClamp ||= shouldClamp;
     if (rafId != null) return;
     rafId = requestAnimationFrame(() => {
       rafId = null;
+      const doClamp = pendingClamp;
+      pendingClamp = false;
       applyTransform();
-      clampAllPanels();
+      if (doClamp) clampAllPanels();
     });
   }
 
-  function renderPane(node, svgText) {
-    revokePaneUrls(node);
-    node.innerHTML = '';
+  async function renderPane(node, svgText, dims = null) {
+    const myToken = (paneTokens.get(node) ?? 0) + 1;
+    paneTokens.set(node, myToken);
 
+    const { width, height } = dims ?? extractSvgDimensions(svgText);
     const wrap = document.createElement('div');
     wrap.className = 'zoom-wrap';
-    const dims = getNaturalSvgDimensions(svgText);
-    if (dims.width && dims.height) {
-      wrap.dataset.svgW = String(dims.width);
-      wrap.dataset.svgH = String(dims.height);
+    if (width && height) {
+      wrap.dataset.svgW = String(width);
+      wrap.dataset.svgH = String(height);
     }
 
     const blob = new Blob([svgText], { type: 'image/svg+xml' });
@@ -132,24 +112,51 @@ export function createViewportController({
     }
     urls.add(url);
 
-    const releaseUrl = () => {
-      if (urls.has(url)) {
-        URL.revokeObjectURL(url);
-        urls.delete(url);
+    const releaseUrl = (u) => {
+      if (urls.has(u)) {
+        URL.revokeObjectURL(u);
+        urls.delete(u);
       }
+    };
+
+    let swapped = false;
+    let loaded = false;
+    const onSettle = () => {
+      loaded = true;
+      if (swapped) releaseUrl(url);
     };
 
     const img = document.createElement('img');
     // Decorative: the user loaded this SVG themselves; reading a blob URL
     // adds no useful information for assistive technology.
     img.alt = '';
-    img.onload = releaseUrl;
-    img.onerror = releaseUrl;
+    img.onload = onSettle;
+    img.onerror = onSettle;
     img.src = url;
-
     wrap.appendChild(img);
-    node.appendChild(wrap);
-    applyTransform();
+
+    const commit = () => {
+      if (paneTokens.get(node) !== myToken) {
+        releaseUrl(url);
+        return;
+      }
+      for (const oldUrl of [...urls]) {
+        if (oldUrl !== url) releaseUrl(oldUrl);
+      }
+      node.replaceChildren(wrap);
+      paneWraps.set(node, wrap);
+      swapped = true;
+      if (loaded || img.complete) releaseUrl(url);
+      applyTransform();
+    };
+
+    if (!paneWraps.has(node)) {
+      commit();
+      return;
+    }
+
+    await (typeof img.decode === 'function' ? img.decode().catch(() => {}) : Promise.resolve());
+    commit();
   }
 
   function setSplitPct(pct) {
@@ -394,7 +401,7 @@ export function createViewportController({
       panX = cx - (cx - panX) * actualFactor;
       panY = cy - (cy - panY) * actualFactor;
       zoom = nextZoom;
-      applyTransform();
+      scheduleTransform(false);
     },
     { passive: false },
   );
@@ -414,7 +421,7 @@ export function createViewportController({
     const onMove = (ev) => {
       panX = px0 + ev.clientX - sx;
       panY = py0 + ev.clientY - sy;
-      applyTransform();
+      scheduleTransform(false);
     };
     const cleanup = () => {
       splitView.style.cursor = '';
@@ -432,8 +439,7 @@ export function createViewportController({
   // Double-click canvas to reset zoom/pan
   splitView.addEventListener('dblclick', (e) => {
     if (e.target.closest('.hud, .split-handle, button, input, a')) return;
-    resetView();
-    applyTransform();
+    resetZoom();
   });
 
   for (const { panel, dragBar } of panels) {
@@ -442,7 +448,7 @@ export function createViewportController({
 
   if (typeof ResizeObserver !== 'undefined') {
     const ro = new ResizeObserver(() => {
-      if (document.body.classList.contains('has-file')) scheduleTransform();
+      if (document.body.classList.contains('has-file')) scheduleTransform(true);
     });
     ro.observe(splitView);
   }
@@ -453,12 +459,19 @@ export function createViewportController({
     panY = 0;
   }
 
+  function resetZoom() {
+    resetView();
+    scheduleTransform(false);
+  }
+
   function stepZoom(f) {
     zoom = Math.max(0.05, Math.min(20, zoom * f));
     applyTransform();
   }
 
   function clearAfter() {
+    paneTokens.set(afterEl, (paneTokens.get(afterEl) ?? 0) + 1);
+    paneWraps.delete(afterEl);
     revokePaneUrls(afterEl);
     afterEl.innerHTML = '';
   }
@@ -468,6 +481,10 @@ export function createViewportController({
       cancelAnimationFrame(rafId);
       rafId = null;
     }
+    pendingClamp = false;
+    paneTokens.set(beforeEl, (paneTokens.get(beforeEl) ?? 0) + 1);
+    paneTokens.set(afterEl, (paneTokens.get(afterEl) ?? 0) + 1);
+    paneWraps.clear();
     revokePaneUrls(beforeEl);
     revokePaneUrls(afterEl);
     beforeEl.innerHTML = '';
@@ -478,12 +495,11 @@ export function createViewportController({
   }
 
   return {
-    renderBefore: (svgText) => renderPane(beforeEl, svgText),
-    renderAfter: (svgText) => renderPane(afterEl, svgText),
+    renderBefore: (svgText, dims) => renderPane(beforeEl, svgText, dims),
+    renderAfter: (svgText, dims) => renderPane(afterEl, svgText, dims),
     clearAfter,
     reset,
-    resetView,
+    resetZoom,
     stepZoom,
-    applyTransform,
   };
 }

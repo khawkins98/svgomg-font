@@ -52,12 +52,21 @@ describe('embedFontFaces', () => {
   });
 
   it('places @font-face after leading @charset and @import rules', () => {
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><style>@charset "utf-8";\n@import url("https://example.com/a.css");\n.a{fill:#000}</style></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><style>@charset "utf-8";\n@import url("https://example.com/a;b.css");\n.a{fill:#000}</style></svg>`;
     const out = embedFontFaces(svg, [MOCK_FONT]);
     const idxImport = out.indexOf('@import');
     const idxFace = out.indexOf('@font-face');
     expect(idxImport).toBeGreaterThan(-1);
     expect(idxFace).toBeGreaterThan(idxImport);
+  });
+
+  it('skips a preceding self-closing <style/> and embeds into the following paired <style>', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><style/><style>.a{fill:red}</style><text>Hi</text></svg>`;
+    const out = embedFontFaces(svg, [MOCK_FONT]);
+    expect(out).toMatch(/<style\/><style>@font-face\{.*?\}\.a\{fill:red\}<\/style>/);
+    const doc = new DOMParser().parseFromString(out, 'image/svg+xml');
+    expect(doc.querySelector('parsererror')).toBeNull();
+    expect(doc.querySelectorAll('style')[1]?.textContent).toContain('@font-face');
   });
 
   it('escapes $, backslash, single quotes, and XML characters safely', () => {

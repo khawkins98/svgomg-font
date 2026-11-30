@@ -369,12 +369,13 @@ body.has-file .split-view:active { cursor: grabbing; }
 /* Preview images are sized and positioned in JS via explicit px width/height
    so zoomed SVGs stay crisp vectors without CSS transform scaling. */
 .zoom-wrap img {
-  max-width: 100%;
-  max-height: 100%;
+  position: absolute;
+  display: block;
+  max-width: none;
+  max-height: none;
   object-fit: contain;
   pointer-events: none;
   user-select: none;
-  display: block;
   /* Soft elevation so a white SVG on the dark checkered canvas reads as a
      floating document card rather than a bleeding rectangle. Uses box-shadow
      instead of filter: drop-shadow for GPU-composited pan/zoom. */

@@ -1,7 +1,8 @@
 import { bytesToBase64 } from './base64.js';
-import { WEIGHT_MAP } from './fontUtils.js';
+import { toError, WEIGHT_MAP } from './fontUtils.js';
 
 const COMBINED_WEIGHT_ITALIC_RE = /^([a-z]+?)(italic|oblique)$/i;
+const POSTSCRIPT_SUFFIX_RE = /PSMT$|MT$|PS$/;
 const VALID_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 /**
@@ -23,31 +24,33 @@ export function parseFamily(name) {
   const tokens = [...rawTokens];
 
   if (tokens.length > 1) {
-    const cleanLast = tokens[tokens.length - 1].replace(/PSMT$|MT$|PS$/, '');
-    const lower = cleanLast.toLowerCase();
-    if (lower === 'italic' || lower === 'oblique') {
+    // Strip PostScript suffixes (always uppercase: PSMT, MT, PS) once per inspected token
+    // so "BoldMT" is recognised as "Bold", "BoldPS" as "Bold", etc.
+    let lastLower = tokens[tokens.length - 1].replace(POSTSCRIPT_SUFFIX_RE, '').toLowerCase();
+    if (lastLower === 'italic' || lastLower === 'oblique') {
       italic = true;
       tokens.pop();
+      lastLower = null;
     } else {
-      const combined = lower.match(COMBINED_WEIGHT_ITALIC_RE);
+      const combined = lastLower.match(COMBINED_WEIGHT_ITALIC_RE);
       if (combined && WEIGHT_MAP[combined[1]] !== undefined) {
         weight = WEIGHT_MAP[combined[1]];
         weightExplicit = true;
         italic = true;
         tokens.pop();
+        lastLower = null;
       }
     }
-  }
 
-  if (tokens.length > 1 && !weightExplicit) {
-    // Strip PostScript suffixes (always uppercase: PSMT, MT, PS) before weight lookup
-    // so "BoldMT" is recognised as "Bold", "BoldPS" as "Bold", etc.
-    const rawLast = tokens[tokens.length - 1];
-    const cleanLast = rawLast.replace(/PSMT$|MT$|PS$/, '').toLowerCase();
-    if (WEIGHT_MAP[cleanLast] !== undefined) {
-      weight = WEIGHT_MAP[cleanLast];
-      weightExplicit = true;
-      tokens.pop();
+    if (tokens.length > 1 && !weightExplicit) {
+      if (lastLower === null) {
+        lastLower = tokens[tokens.length - 1].replace(POSTSCRIPT_SUFFIX_RE, '').toLowerCase();
+      }
+      if (WEIGHT_MAP[lastLower] !== undefined) {
+        weight = WEIGHT_MAP[lastLower];
+        weightExplicit = true;
+        tokens.pop();
+      }
     }
   }
 
@@ -68,7 +71,7 @@ export function parseFamily(name) {
  * @returns {string}
  */
 export function normalizePostScriptName(name) {
-  const stripped = name.replace(/PSMT$|MT$|PS$/, '');
+  const stripped = name.replace(POSTSCRIPT_SUFFIX_RE, '');
   return stripped.replace(/([A-Z][a-z]+)/g, ' $1').trim().replace(/\s+/g, ' ');
 }
 
@@ -91,24 +94,38 @@ function buildTimeoutSignal(callerSignal, timeoutMs) {
   if (typeof AbortSignal.any === 'function') {
     return AbortSignal.any([callerSignal, timeoutSig]);
   }
+  // Without AbortSignal.any, drop the per-request timeout so caller cancellation
+  // stays wired without leaking manual 'abort' listeners across retries.
   return callerSignal;
+}
+
+function classifyFetchError(err, signal) {
+  if (err?.name === 'AbortError' && signal?.aborted) {
+    return { status: 'aborted' };
+  }
+  return { status: 'error', error: toError(err) };
 }
 
 /**
  * Fetch a WOFF2 URL and validate WOFF2 magic bytes (`0x77 0x4F 0x46 0x32`).
- * Distinguishes clean 404/invalid payloads from transient network/server errors.
+ * Distinguishes clean 404/invalid payloads from transient network/server errors
+ * and caller-initiated aborts.
  *
  * @param {string} url
  * @param {{signal?: AbortSignal, timeoutMs?: number}} [opts]
- * @returns {Promise<{status: 'ok', bytes: Uint8Array} | {status: 'not_found'} | {status: 'error', error: Error}>}
+ * @returns {Promise<{status: 'ok', bytes: Uint8Array} | {status: 'not_found'} | {status: 'aborted'} | {status: 'error', error: Error}>}
  */
 async function tryFetchWoff2(url, { signal, timeoutMs = 8000 } = {}) {
+  if (signal?.aborted) {
+    return { status: 'aborted' };
+  }
+
   let res;
   try {
     const reqSignal = buildTimeoutSignal(signal, timeoutMs);
     res = await fetch(url, reqSignal ? { signal: reqSignal } : undefined);
   } catch (err) {
-    return { status: 'error', error: err instanceof Error ? err : new Error(String(err)) };
+    return classifyFetchError(err, signal);
   }
 
   if (!res.ok) {
@@ -122,7 +139,7 @@ async function tryFetchWoff2(url, { signal, timeoutMs = 8000 } = {}) {
   try {
     buf = new Uint8Array(await res.arrayBuffer());
   } catch (err) {
-    return { status: 'error', error: err instanceof Error ? err : new Error(String(err)) };
+    return classifyFetchError(err, signal);
   }
 
   // Sanity check: woff2 files start with 0x77 0x4F 0x46 0x32 ("wOF2")
@@ -135,13 +152,17 @@ async function tryFetchWoff2(url, { signal, timeoutMs = 8000 } = {}) {
 /**
  * Resolve a font face (or family name string) from Fontsource via jsDelivr.
  * Returns structured status so callers can distinguish CDN misses from transient
- * network errors and avoid caching transient failures.
+ * network errors / caller aborts and avoid caching non-final outcomes.
  *
  * @param {string | {family: string, weight?: number, style?: string, weightExplicit?: boolean}} faceOrName
  * @param {{signal?: AbortSignal, timeoutMs?: number}} [opts]
- * @returns {Promise<{status: 'ok', font: object} | {status: 'not_found'} | {status: 'error', error: Error}>}
+ * @returns {Promise<{status: 'ok', font: object} | {status: 'not_found'} | {status: 'aborted'} | {status: 'error', error: Error}>}
  */
 export async function resolveFontsourceFace(faceOrName, opts = {}) {
+  if (opts.signal?.aborted) {
+    return { status: 'aborted' };
+  }
+
   const face =
     typeof faceOrName === 'string'
       ? { family: faceOrName, weight: 400, style: 'normal', weightExplicit: false }
@@ -175,9 +196,12 @@ export async function resolveFontsourceFace(faceOrName, opts = {}) {
   let lastError = null;
   for (const url of candidates) {
     if (opts.signal?.aborted) {
-      return { status: 'error', error: new Error('Aborted') };
+      return { status: 'aborted' };
     }
     const result = await tryFetchWoff2(url, opts);
+    if (result.status === 'aborted') {
+      return result;
+    }
     if (result.status === 'ok') {
       return {
         status: 'ok',

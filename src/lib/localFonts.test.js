@@ -14,6 +14,10 @@ describe('parseLocalFontStyle', () => {
     expect(parseLocalFontStyle('Ultra Light')).toEqual({ weight: 200, style: 'normal' });
     expect(parseLocalFontStyle('Ultra Bold')).toEqual({ weight: 800, style: 'normal' });
     expect(parseLocalFontStyle('Demi Bold Oblique')).toEqual({ weight: 600, style: 'italic' });
+    expect(parseLocalFontStyle('Thin')).toEqual({ weight: 100, style: 'normal' });
+    expect(parseLocalFontStyle('Book')).toEqual({ weight: 400, style: 'normal' });
+    expect(parseLocalFontStyle('Black Italic')).toEqual({ weight: 900, style: 'italic' });
+    expect(parseLocalFontStyle('600')).toEqual({ weight: 600, style: 'normal' });
   });
 });
 

@@ -182,4 +182,29 @@ describe('fetchFontAsBase64 & resolveFontsourceFace', () => {
     expect(res.status).toBe('not_found');
     expect(fetch).not.toHaveBeenCalled();
   });
+
+  it('returns status: aborted when AbortSignal is aborted, while keeping TimeoutError as error', async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    expect(await resolveFontsourceFace('Roboto', { signal: preAborted.signal })).toEqual({
+      status: 'aborted',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+
+    const inFlightAc = new AbortController();
+    fetch.mockImplementationOnce(async () => {
+      inFlightAc.abort();
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    });
+    expect(await resolveFontsourceFace('Roboto', { signal: inFlightAc.signal })).toEqual({
+      status: 'aborted',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    const activeAc = new AbortController();
+    fetch.mockRejectedValue(new DOMException('Timed out', 'TimeoutError'));
+    const timeoutRes = await resolveFontsourceFace('Roboto', { signal: activeAc.signal });
+    expect(timeoutRes.status).toBe('error');
+    expect(timeoutRes.error.name).toBe('TimeoutError');
+  });
 });

@@ -1,20 +1,5 @@
-import { faceKey } from '../lib/fontUtils.js';
-
-function el(tag, attrs = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v == null || v === false) continue;
-    if (k === 'className') node.className = v;
-    else if (k === 'textContent') node.textContent = v;
-    else if (k === 'hidden') node.hidden = Boolean(v);
-    else node.setAttribute(k, String(v));
-  }
-  for (const child of children) {
-    if (child == null) continue;
-    node.append(typeof child === 'string' ? document.createTextNode(child) : child);
-  }
-  return node;
-}
+import { faceKey, formatFaceLabel } from '../lib/fontUtils.js';
+import { el } from './dom.js';
 
 /**
  * Create a safe, DOM-only upload & local-font slot controller for `#font-uploads`.
@@ -96,6 +81,31 @@ export function createUploadPanel(container, callbacks) {
     );
   }
 
+  function buildCallout({ found = false, icon, title, body = null, guide = false }) {
+    return el(
+      'div',
+      { className: found ? 'system-font-callout system-font-callout--found' : 'system-font-callout' },
+      el('div', { className: 'system-font-callout-icon', textContent: icon }),
+      el(
+        'div',
+        { className: 'system-font-callout-body' },
+        el('strong', {}, title),
+        body,
+        guide ? buildOsGuide() : null,
+      ),
+    );
+  }
+
+  function buildRowLabel(iconClass, icon, faceLabel, metaClass = null, metaText = null) {
+    return el(
+      'span',
+      { className: 'upload-face-label' },
+      el('span', { className: iconClass, textContent: icon }),
+      metaText ? ` ${faceLabel} ` : ` ${faceLabel}`,
+      metaText ? el('span', { className: metaClass, textContent: metaText }) : null,
+    );
+  }
+
   function render({
     faceResults = [],
     subsetInfo = new Map(),
@@ -103,27 +113,34 @@ export function createUploadPanel(container, callbacks) {
     ttcRejected = false,
     hasQueryLocalFonts = 'queryLocalFonts' in window,
   }) {
+    const activeFocusId = container.contains(document.activeElement)
+      ? (document.activeElement?.dataset?.focusId ?? null)
+      : null;
+
     container.innerHTML = '';
 
-    const relevant = faceResults.filter(
-      (r) =>
-        r.status === 'missing' ||
-        r.status === 'network-error' ||
-        r.status === 'local' ||
-        r.status === 'upload',
-    );
+    const relevant = [];
+    const missingEntries = [];
+    const localEntries = [];
+    const uploadedEntries = [];
+    for (const r of faceResults) {
+      if (r.status === 'missing' || r.status === 'network-error') {
+        missingEntries.push(r);
+        relevant.push(r);
+      } else if (r.status === 'local') {
+        localEntries.push(r);
+        relevant.push(r);
+      } else if (r.status === 'upload') {
+        uploadedEntries.push(r);
+        relevant.push(r);
+      }
+    }
 
     if (!relevant.length) {
       container.hidden = true;
       return;
     }
     container.hidden = false;
-
-    const missingEntries = relevant.filter(
-      (r) => r.status === 'missing' || r.status === 'network-error',
-    );
-    const localEntries = relevant.filter((r) => r.status === 'local');
-    const uploadedEntries = relevant.filter((r) => r.status === 'upload');
 
     const hasMissing = missingEntries.length > 0;
     const hasLocal = localEntries.length > 0;
@@ -133,44 +150,33 @@ export function createUploadPanel(container, callbacks) {
     if (hasLocal && !hasMissing) {
       const localNames = [...new Set(localEntries.map((r) => r.face.family))].join(', ');
       container.appendChild(
-        el(
-          'div',
-          { className: 'system-font-callout system-font-callout--found' },
-          el('div', { className: 'system-font-callout-icon', textContent: '✓' }),
-          el(
-            'div',
-            { className: 'system-font-callout-body' },
-            el('strong', {}, `${localNames} detected on this device — embedded`),
-            el(
-              'p',
-              {},
-              'The font was read from your system and embedded in the output SVG. It will display correctly for ',
-              el('em', {}, 'everyone'),
-              ', not just users who have it installed. The embedded format is TrueType, which may be larger than .woff2 — use "Replace" below to optimise.',
-            ),
-            buildOsGuide(),
+        buildCallout({
+          found: true,
+          icon: '✓',
+          title: `${localNames} detected on this device — embedded`,
+          body: el(
+            'p',
+            {},
+            'The font was read from your system and embedded in the output SVG. It will display correctly for ',
+            el('em', {}, 'everyone'),
+            ', not just users who have it installed. The embedded format is TrueType, which may be larger than .woff2 — use "Replace" below to optimise.',
           ),
-        ),
+          guide: true,
+        }),
       );
     } else if (hasLocal && hasMissing) {
       const missingNames = [...new Set(missingEntries.map((r) => r.face.family))].join(', ');
       container.appendChild(
-        el(
-          'div',
-          { className: 'system-font-callout' },
-          el('div', { className: 'system-font-callout-icon', textContent: '⚠' }),
-          el(
-            'div',
-            { className: 'system-font-callout-body' },
-            el('strong', {}, `Some fonts resolved locally; ${missingNames} still missing`),
-            el(
-              'p',
-              {},
-              'Only some faces could be read from your device. Upload font files below for the remaining faces so the SVG renders everywhere.',
-            ),
-            buildOsGuide(),
+        buildCallout({
+          icon: '⚠',
+          title: `Some fonts resolved locally; ${missingNames} still missing`,
+          body: el(
+            'p',
+            {},
+            'Only some faces could be read from your device. Upload font files below for the remaining faces so the SVG renders everywhere.',
           ),
-        ),
+          guide: true,
+        }),
       );
     } else if (hasMissing) {
       const missingNames = [...new Set(missingEntries.map((r) => r.face.family))].join(', ');
@@ -179,45 +185,30 @@ export function createUploadPanel(container, callbacks) {
         ? ' TrueType Collection (.ttc) fonts on your system cannot be embedded directly — upload individual .ttf or .woff2 files below.'
         : '';
       container.appendChild(
-        el(
-          'div',
-          { className: 'system-font-callout' },
-          el('div', { className: 'system-font-callout-icon', textContent: '⚠' }),
-          el(
-            'div',
-            { className: 'system-font-callout-body' },
-            el(
-              'strong',
-              {},
-              onlyNetworkErrors
-                ? `${missingNames} could not be fetched from Fontsource`
-                : `${missingNames} isn't on Fontsource — your preview may be misleading`,
-            ),
-            el(
-              'p',
-              {},
-              'If your preview looks correct, your browser is rendering it with your local copy of ',
-              el('em', {}, missingNames),
-              '. Other users who don\'t have it installed will see a different font. Upload the font file below to embed it in the SVG for everyone.',
-              ttcNote,
-            ),
-            buildOsGuide(),
+        buildCallout({
+          icon: '⚠',
+          title: onlyNetworkErrors
+            ? `${missingNames} could not be fetched from Fontsource`
+            : `${missingNames} isn't on Fontsource — your preview may be misleading`,
+          body: el(
+            'p',
+            {},
+            'If your preview looks correct, your browser is rendering it with your local copy of ',
+            el('em', {}, missingNames),
+            '. Other users who don\'t have it installed will see a different font. Upload the font file below to embed it in the SVG for everyone.',
+            ttcNote,
           ),
-        ),
+          guide: true,
+        }),
       );
     } else if (hasUploaded) {
       const uploadedNames = [...new Set(uploadedEntries.map((r) => r.face.family))].join(', ');
       container.appendChild(
-        el(
-          'div',
-          { className: 'system-font-callout system-font-callout--found' },
-          el('div', { className: 'system-font-callout-icon', textContent: '✓' }),
-          el(
-            'div',
-            { className: 'system-font-callout-body' },
-            el('strong', {}, `${uploadedNames} embedded from uploaded font files`),
-          ),
-        ),
+        buildCallout({
+          found: true,
+          icon: '✓',
+          title: `${uploadedNames} embedded from uploaded font files`,
+        }),
       );
     }
 
@@ -247,6 +238,7 @@ export function createUploadPanel(container, callbacks) {
       const detectBtn = el('button', {
         type: 'button',
         className: 'detect-local-btn',
+        'data-focus-id': 'detect',
         textContent: isRetry ? 'Retry font detection' : 'Detect installed fonts',
         title:
           localStatus === 'denied'
@@ -268,7 +260,12 @@ export function createUploadPanel(container, callbacks) {
         detectNote.className = 'detect-local-note detect-local-note--prompt';
         detectNote.textContent = "👆 Look for a permission prompt in your browser's address bar";
 
-        const res = await callbacks.onDetectLocal();
+        let res;
+        try {
+          res = await callbacks.onDetectLocal();
+        } catch {
+          res = { status: 'error' };
+        }
         if (!res || res.status === 'found' || res.status === 'stale') return;
 
         detectBtn.disabled = false;
@@ -295,10 +292,8 @@ export function createUploadPanel(container, callbacks) {
     for (const entry of relevant) {
       const { face, status, font } = entry;
       const key = faceKey(face);
-      const weightLabel =
-        face.weight === 400 ? 'Regular' : face.weight === 700 ? 'Bold' : String(face.weight);
-      const styleLabel = face.style !== 'normal' ? ` ${face.style}` : '';
-      const faceLabel = `${face.family} ${weightLabel}${styleLabel}`;
+      const faceLabel = formatFaceLabel(face, { friendlyWeight: true });
+      const focusId = `face:${key}`;
 
       const row = el('div', { className: 'upload-face-row' });
 
@@ -309,19 +304,17 @@ export function createUploadPanel(container, callbacks) {
           ? `${Math.round(sub.originalBytes / 1024)} KB → ${Math.round(sub.subsetBytes / 1024)} KB (subset)`
           : `${kb} KB`;
         const subNote = font.substituted ? ` · matched ${font.matchedStyle}` : '';
-        const label = el(
-          'span',
-          { className: 'upload-face-label' },
-          el('span', { className: 'face-local', textContent: '✓' }),
-          ` ${faceLabel} `,
-          el('span', {
-            className: 'face-local-note',
-            textContent: `· system font · ${font.cssFormat} · ${sizeStr}${subNote}`,
-          }),
+        const label = buildRowLabel(
+          'face-local',
+          '✓',
+          faceLabel,
+          'face-local-note',
+          `· system font · ${font.cssFormat} · ${sizeStr}${subNote}`,
         );
         const replaceBtn = el('button', {
           type: 'button',
           className: 'upload-face-replace',
+          'data-focus-id': focusId,
           title: 'Replace system font with your own .woff2 for smaller output',
           'aria-label': `Replace ${faceLabel} with a .woff2 file`,
           textContent: 'Replace with .woff2',
@@ -333,19 +326,17 @@ export function createUploadPanel(container, callbacks) {
         const sizeNote = sub
           ? ` · ${Math.round(sub.originalBytes / 1024)} KB → ${Math.round(sub.subsetBytes / 1024)} KB (subset)`
           : '';
-        const label = el(
-          'span',
-          { className: 'upload-face-label' },
-          el('span', { className: 'face-ok', textContent: '✓' }),
-          ` ${faceLabel} `,
-          el('span', {
-            className: 'face-upload-meta',
-            textContent: `· ${font.fileName}${sizeNote}`,
-          }),
+        const label = buildRowLabel(
+          'face-ok',
+          '✓',
+          faceLabel,
+          'face-upload-meta',
+          `· ${font.fileName}${sizeNote}`,
         );
         const removeBtn = el('button', {
           type: 'button',
           className: 'upload-face-remove',
+          'data-focus-id': focusId,
           title: 'Remove uploaded font',
           'aria-label': `Remove ${faceLabel}`,
           textContent: '×',
@@ -354,16 +345,17 @@ export function createUploadPanel(container, callbacks) {
         row.append(label, removeBtn);
       } else {
         const isNetErr = status === 'network-error';
-        const label = el(
-          'span',
-          { className: 'upload-face-label' },
-          el('span', { className: 'face-miss', textContent: isNetErr ? '⚠' : '✗' }),
-          ` ${faceLabel}`,
-          isNetErr ? el('span', { className: 'face-upload-meta', textContent: ' · CDN error' }) : null,
+        const label = buildRowLabel(
+          'face-miss',
+          isNetErr ? '⚠' : '✗',
+          faceLabel,
+          isNetErr ? 'face-upload-meta' : null,
+          isNetErr ? '· CDN error' : null,
         );
         const uploadBtn = el('button', {
           type: 'button',
           className: 'upload-face-btn',
+          'data-focus-id': focusId,
           'aria-label': `Upload font file for ${faceLabel}`,
           textContent: 'Upload font',
         });
@@ -413,6 +405,13 @@ export function createUploadPanel(container, callbacks) {
           'Only embed fonts if your license permits. SVGOMG-Font does not verify font rights.',
       }),
     );
+
+    if (activeFocusId) {
+      const target = [...container.querySelectorAll('[data-focus-id]')].find(
+        (node) => node.dataset.focusId === activeFocusId,
+      );
+      target?.focus();
+    }
   }
 
   return { render };

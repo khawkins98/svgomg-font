@@ -1,8 +1,10 @@
 import { utf8ByteLength } from './lib/base64.js';
-import { bufferToFontObject, faceKey } from './lib/fontUtils.js';
+import { bufferToFontObject, faceKey, toError } from './lib/fontUtils.js';
 import { queryAndMatchLocalFonts } from './lib/localFonts.js';
-import { extractFontFamilies, hasDeprecatedSvgFonts } from './lib/parseSvg.js';
+import { svgoPass } from './lib/optimize.js';
+import { analyzeSvg } from './lib/parseSvg.js';
 import { runPipeline } from './lib/pipeline.js';
+import { el } from './ui/dom.js';
 import { createUploadPanel } from './ui/uploadPanel.js';
 import { createViewportController } from './ui/viewport.js';
 
@@ -77,6 +79,16 @@ const viewport = createViewportController({
   ],
 });
 
+function cachedQueryLocalFonts(targetSession) {
+  if (typeof window.queryLocalFonts !== 'function') return undefined;
+  return async () => {
+    if (!targetSession.localFontList) {
+      targetSession.localFontList = await window.queryLocalFonts();
+    }
+    return targetSession.localFontList;
+  };
+}
+
 const uploadPanel = createUploadPanel(els.fontUploads, {
   async onUploadFace(face, file) {
     const targetSession = session;
@@ -85,15 +97,17 @@ const uploadPanel = createUploadPanel(els.fontUploads, {
       const fontObj = await readFontFile(file, face);
       if (session !== targetSession) return;
       targetSession.userFonts.set(faceKey(face), fontObj);
+      targetSession.userFontsVersion++;
       process();
     } catch (err) {
       if (session !== targetSession) return;
-      log('err', `Font upload failed: ${err.message}`);
+      log('err', `Font upload failed: ${toError(err).message}`);
     }
   },
   onRemoveFace(face) {
     if (!session) return;
     session.userFonts.delete(faceKey(face));
+    session.userFontsVersion++;
     process();
   },
   async onDetectLocal() {
@@ -102,7 +116,19 @@ const uploadPanel = createUploadPanel(els.fontUploads, {
     const missingFaces = targetSession.lastMissingFaces ?? [];
     if (!missingFaces.length) return { status: 'notfound' };
 
-    const res = await queryAndMatchLocalFonts(missingFaces, { allowPrompt: true });
+    // Always query fresh on explicit user click so newly installed fonts are picked up.
+    const freshQuery =
+      typeof window.queryLocalFonts === 'function'
+        ? async () => {
+            const list = await window.queryLocalFonts();
+            targetSession.localFontList = list;
+            return list;
+          }
+        : undefined;
+    const res = await queryAndMatchLocalFonts(missingFaces, {
+      allowPrompt: true,
+      ...(freshQuery ? { queryLocalFonts: freshQuery } : {}),
+    });
     if (session !== targetSession) return { status: 'stale' };
 
     targetSession.localStatus = res.status;
@@ -111,6 +137,7 @@ const uploadPanel = createUploadPanel(els.fontUploads, {
       targetSession.userFonts.set(k, fontObj);
     }
     if (res.resolved.size > 0) {
+      targetSession.userFontsVersion++;
       process();
     }
     return { status: res.status };
@@ -157,12 +184,12 @@ function ingestSvg(text, sourceName, downloadName) {
     reportInputError(`"${sourceName || 'Input'}" does not appear to be a valid SVG file.`);
     return false;
   }
-  const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
-  if (doc.querySelector('parsererror') || doc.documentElement?.localName !== 'svg') {
+  const analysis = analyzeSvg(text);
+  if (!analysis.valid) {
     reportInputError(`"${sourceName || 'Input'}" contains invalid XML and could not be parsed.`);
     return false;
   }
-  setInput(text, sourceName, downloadName);
+  setInput(text, sourceName, downloadName, analysis);
   return true;
 }
 
@@ -179,7 +206,7 @@ async function loadFile(file) {
     ingestSvg(text, file.name, downloadName);
   } catch (err) {
     if (token !== loadToken) return;
-    reportInputError(`Failed to read "${file.name}": ${err.message}`);
+    reportInputError(`Failed to read "${file.name}": ${toError(err).message}`);
   }
 }
 
@@ -196,26 +223,32 @@ async function loadSample(sample) {
     ingestSvg(text, sample.file, downloadName);
   } catch (err) {
     if (token !== loadToken) return;
-    reportInputError(`Could not load sample "${sample.name}": ${err.message}`);
+    reportInputError(`Could not load sample "${sample.name}": ${toError(err).message}`);
   }
 }
 
-function loadPastedSvg(text, name = 'pasted.svg') {
-  ++loadToken;
+function loadPastedSvg(text, name = 'pasted.svg', token = ++loadToken) {
+  if (token !== loadToken) return;
   const downloadName = `${name.replace(/\.svg$/i, '')}-embedded.svg`;
   ingestSvg(text, name, downloadName);
 }
 
-function setInput(text, sourceName, downloadName) {
+function setInput(text, sourceName, downloadName, analysis) {
   session?.abortController?.abort();
   viewport.reset();
 
+  const inputBytes = utf8ByteLength(text);
   session = {
     svg: text,
+    analysis,
+    inputBytes,
     sourceName,
     downloadName,
     processedSvg: null,
     userFonts: new Map(),
+    userFontsVersion: 0,
+    preSvgoCache: null,
+    localFontList: null,
     localStatus: null,
     ttcRejected: false,
     lastMissingFaces: [],
@@ -228,19 +261,19 @@ function setInput(text, sourceName, downloadName) {
   els.download.hidden = true;
   els.copyBtn.hidden = true;
   els.loadedName.textContent = sourceName;
-  els.beforeMeta.textContent = describe(text);
+  els.beforeMeta.textContent = describe(analysis, inputBytes);
   els.afterMeta.textContent = '';
   els.report.innerHTML = '';
 
   // Add `has-file` BEFORE renderBefore so `.split-view` has non-zero dimensions
   // immediately instead of retrying in requestAnimationFrame.
   document.body.classList.add('has-file');
-  viewport.renderBefore(text);
+  viewport.renderBefore(text, analysis.dimensions);
 
   els.closeBtn.focus();
 
-  const kb = (utf8ByteLength(text) / 1024).toFixed(1);
-  const families = extractFontFamilies(text);
+  const kb = (inputBytes / 1024).toFixed(1);
+  const { families } = analysis;
   clog(
     'info',
     `📄 Loaded: ${sourceName || 'pasted SVG'} (${kb} KB)`,
@@ -270,66 +303,96 @@ function closeFile() {
   els.heroFileBtn.focus();
 }
 
-function describe(text) {
-  const families = extractFontFamilies(text);
-  const hasDep = hasDeprecatedSvgFonts(text);
-  const size = utf8ByteLength(text);
+function describe(analysis, inputBytes) {
+  const { families, hasDeprecatedFonts } = analysis;
   return [
-    `${size.toLocaleString()} bytes`,
+    `${inputBytes.toLocaleString()} bytes`,
     families.length ? `families: ${families.join(', ')}` : 'no font-family declarations',
-    hasDep ? 'deprecated <font> blocks present' : null,
+    hasDeprecatedFonts ? 'deprecated <font> blocks present' : null,
   ]
     .filter(Boolean)
     .join(' · ');
 }
 
-function renderAfterMeta(node, text, result) {
-  node.innerHTML = '';
-  const size = utf8ByteLength(text);
-  node.appendChild(document.createTextNode(`${size.toLocaleString()} bytes`));
-
+function renderAfterMeta(node, result) {
+  const size = result.outputBytes ?? utf8ByteLength(result.svg);
   const totalFaces = result.embeddedCount + result.alreadyEmbeddedCount;
-  if (totalFaces > 0) {
-    node.appendChild(document.createTextNode(' · '));
-    const badge = document.createElement('span');
-    const faceLabel = `${totalFaces} font face${totalFaces === 1 ? '' : 's'} embedded`;
-    if (!result.anyMissing) {
-      badge.className = 'meta-embedded';
-      badge.textContent = `${faceLabel} · renders everywhere ✓`;
-    } else {
-      badge.className = 'meta-embedded meta-partial';
-      badge.textContent = `${faceLabel} · some faces missing`;
-    }
-    node.appendChild(badge);
+  if (totalFaces <= 0) {
+    node.textContent = `${size.toLocaleString()} bytes`;
+    return;
   }
+  const faceLabel = `${totalFaces} font face${totalFaces === 1 ? '' : 's'} embedded`;
+  const badge = el('span', {
+    className: result.anyMissing ? 'meta-embedded meta-partial' : 'meta-embedded',
+    textContent: result.anyMissing
+      ? `${faceLabel} · some faces missing`
+      : `${faceLabel} · renders everywhere ✓`,
+  });
+  node.replaceChildren(
+    document.createTextNode(`${size.toLocaleString()} bytes · `),
+    badge,
+  );
 }
 
 function renderNoFontsReport(lines) {
-  els.report.innerHTML = '';
-  const warn = document.createElement('span');
-  warn.className = 'warn';
-  warn.appendChild(document.createTextNode('No '));
-  const code = document.createElement('code');
-  code.textContent = 'font-family';
-  warn.appendChild(code);
-  warn.appendChild(
-    document.createTextNode(
-      ' declarations found — this SVG has no fonts to embed.\nWrong tool? If you just need to optimise an SVG, try ',
+  const warn = el(
+    'span',
+    { className: 'warn' },
+    'No ',
+    el('code', {}, 'font-family'),
+    ' declarations found — this SVG has no fonts to embed.\nWrong tool? If you just need to optimise an SVG, try ',
+    el(
+      'a',
+      {
+        href: 'https://svgomg.net/',
+        target: '_blank',
+        rel: 'noopener noreferrer',
+      },
+      'SVGOMG →',
     ),
   );
-  const link = document.createElement('a');
-  link.href = 'https://svgomg.net/';
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
-  link.textContent = 'SVGOMG →';
-  warn.appendChild(link);
-  els.report.appendChild(warn);
-
   if (lines.length) {
-    const extra = document.createElement('span');
-    extra.textContent = '\n' + lines.join('\n');
-    els.report.appendChild(extra);
+    els.report.replaceChildren(warn, el('span', { textContent: '\n' + lines.join('\n') }));
+  } else {
+    els.report.replaceChildren(warn);
   }
+}
+
+function reportHeader(result, localStatus) {
+  if (result.anyLocalFont && !result.anyMissing) {
+    return (
+      'Font not found on Fontsource CDN — loaded from your device instead.\n' +
+      'Embedded as TrueType, which may be larger than .woff2.\n' +
+      'Upload .woff2 files below to reduce output size:\n\n'
+    );
+  }
+  if (result.anyLocalFont && result.anyMissing) {
+    return (
+      'Some fonts loaded from your device; others could not be found.\n' +
+      'Upload .woff2 / .ttf / .otf files below for the missing faces:\n\n'
+    );
+  }
+  if (result.anyNetworkError) {
+    return (
+      'Fontsource CDN request failed (network or server error).\n' +
+      'Toggle an option to retry, or upload a font file below:\n\n'
+    );
+  }
+  let detectionNote = '';
+  if (localStatus === 'notfound') {
+    detectionNote = 'Checked your installed fonts — not found on this device.\n';
+  } else if (localStatus === 'denied') {
+    detectionNote = 'Local font detection was blocked by your browser.\n';
+  }
+  return (
+    'Font not on Fontsource (commercial/proprietary).\n' +
+    detectionNote +
+    'Upload a font file below to embed it:\n\n'
+  );
+}
+
+function makeCacheKey(opts, userFontsVersion) {
+  return `${opts.strip ? 1 : 0}|${opts.embed ? 1 : 0}|${opts.subset ? 1 : 0}|${userFontsVersion}`;
 }
 
 async function process() {
@@ -344,7 +407,6 @@ async function process() {
   s.processedSvg = null;
   els.download.hidden = true;
   els.copyBtn.hidden = true;
-  viewport.clearAfter();
   els.afterMeta.textContent = '';
 
   const opts = {
@@ -356,95 +418,123 @@ async function process() {
   log('info', 'Processing…');
 
   try {
-    const result = await runPipeline(s.svg, opts, {
-      fontCache,
-      userFonts: s.userFonts,
-      allowLocalPrompt: false,
-      signal: controller.signal,
-      onLog: clog,
-      resolveLocalFonts: async (faces, localOpts) => {
-        // Avoid repeating automatic permission prompts/queries once definitively resolved/denied
-        if (s.localStatus === 'denied' || s.localStatus === 'notfound') {
-          return { resolved: new Map(), status: s.localStatus, ttcRejected: s.ttcRejected };
+    const cacheKey = makeCacheKey(opts, s.userFontsVersion);
+    let result;
+
+    if (s.preSvgoCache?.key === cacheKey) {
+      const base = s.preSvgoCache.baseResult;
+      if (!opts.svgo) {
+        result = base;
+      } else {
+        try {
+          const optSvg = await svgoPass(base.svg);
+          controller.signal.throwIfAborted?.();
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          if (session !== s || s.runId !== myRunId) return;
+          const baseBytes = base.outputBytes ?? utf8ByteLength(base.svg);
+          const outputBytes = utf8ByteLength(optSvg);
+          result = {
+            ...base,
+            svg: optSvg,
+            outputBytes,
+            lines: [
+              ...base.lines,
+              `SVGO: ${baseBytes.toLocaleString()} → ${outputBytes.toLocaleString()} bytes.`,
+            ],
+          };
+        } catch (svgoErr) {
+          if (svgoErr?.name === 'AbortError' || controller.signal.aborted) throw svgoErr;
+          if (session !== s || s.runId !== myRunId) return;
+          result = {
+            ...base,
+            lines: [...base.lines, `SVGO failed: ${toError(svgoErr).message}`],
+          };
         }
-        return queryAndMatchLocalFonts(faces, localOpts);
-      },
-    });
+      }
+    } else {
+      result = await runPipeline(s.svg, opts, {
+        analysis: s.analysis,
+        fontCache,
+        userFonts: s.userFonts,
+        allowLocalPrompt: false,
+        signal: controller.signal,
+        onLog: clog,
+        resolveLocalFonts: async (faces, localOpts) => {
+          // Avoid repeating automatic permission prompts/queries once definitively resolved/denied
+          if (s.localStatus === 'denied' || s.localStatus === 'notfound') {
+            return { resolved: new Map(), status: s.localStatus, ttcRejected: s.ttcRejected };
+          }
+          const q = cachedQueryLocalFonts(s);
+          return queryAndMatchLocalFonts(faces, {
+            ...localOpts,
+            ...(q ? { queryLocalFonts: q } : {}),
+          });
+        },
+      });
+
+      if (session !== s || s.runId !== myRunId) return;
+
+      if (result.localStatus) s.localStatus = result.localStatus;
+      if (result.ttcRejected) s.ttcRejected = true;
+      if (result.newlyResolvedLocal.size > 0) {
+        for (const [k, fontObj] of result.newlyResolvedLocal) {
+          s.userFonts.set(k, fontObj);
+        }
+        s.userFontsVersion++;
+      }
+
+      if (!result.anyNetworkError) {
+        s.preSvgoCache = {
+          key: makeCacheKey(opts, s.userFontsVersion),
+          baseResult: {
+            ...result,
+            newlyResolvedLocal: new Map(),
+            svg: result.preSvgoSvg,
+            lines: result.preSvgoLines,
+            outputBytes: result.preSvgoBytes,
+          },
+        };
+      }
+    }
 
     if (session !== s || s.runId !== myRunId) return;
 
-    if (result.localStatus) s.localStatus = result.localStatus;
-    if (result.ttcRejected) s.ttcRejected = true;
-    for (const [k, fontObj] of result.newlyResolvedLocal) {
-      s.userFonts.set(k, fontObj);
-    }
     s.lastMissingFaces = result.missingFaces;
     s.processedSvg = result.svg;
 
-    viewport.renderAfter(result.svg);
-    renderAfterMeta(els.afterMeta, result.svg, result);
+    viewport.renderAfter(result.svg, s.analysis.dimensions);
+    renderAfterMeta(els.afterMeta, result);
     els.download.hidden = false;
     els.copyBtn.hidden = false;
 
     if (result.noFontFound) {
       renderNoFontsReport(result.lines);
-      uploadPanel.render({ faceResults: [] });
     } else if (result.anyMissing || result.anyLocalFont) {
-      els.report.innerHTML = '';
-      const warn = document.createElement('span');
-      warn.className = 'warn';
-
-      let header;
-      if (result.anyLocalFont && !result.anyMissing) {
-        header =
-          'Font not found on Fontsource CDN — loaded from your device instead.\n' +
-          'Embedded as TrueType, which may be larger than .woff2.\n' +
-          'Upload .woff2 files below to reduce output size:\n\n';
-      } else if (result.anyLocalFont && result.anyMissing) {
-        header =
-          'Some fonts loaded from your device; others could not be found.\n' +
-          'Upload .woff2 / .ttf / .otf files below for the missing faces:\n\n';
-      } else if (result.anyNetworkError) {
-        header =
-          'Fontsource CDN request failed (network or server error).\n' +
-          'Toggle an option to retry, or upload a font file below:\n\n';
-      } else {
-        let detectionNote = '';
-        if (s.localStatus === 'notfound') {
-          detectionNote = 'Checked your installed fonts — not found on this device.\n';
-        } else if (s.localStatus === 'denied') {
-          detectionNote = 'Local font detection was blocked by your browser.\n';
-        }
-        header =
-          'Font not on Fontsource (commercial/proprietary).\n' +
-          detectionNote +
-          'Upload a font file below to embed it:\n\n';
-      }
-
-      warn.textContent = header + result.lines.join('\n');
-      els.report.appendChild(warn);
-
-      uploadPanel.render({
-        faceResults: result.faces,
-        subsetInfo: result.subsetInfo,
-        localStatus: s.localStatus,
-        ttcRejected: s.ttcRejected,
-      });
+      els.report.replaceChildren(
+        el('span', {
+          className: 'warn',
+          textContent: reportHeader(result, s.localStatus) + result.lines.join('\n'),
+        }),
+      );
     } else {
       log('ok', result.lines.join('\n'));
-      uploadPanel.render({
-        faceResults: result.faces,
-        subsetInfo: result.subsetInfo,
-        localStatus: s.localStatus,
-        ttcRejected: s.ttcRejected,
-      });
     }
+
+    uploadPanel.render({
+      faceResults: result.noFontFound ? [] : result.faces,
+      subsetInfo: result.subsetInfo,
+      localStatus: s.localStatus,
+      ttcRejected: s.ttcRejected,
+    });
   } catch (err) {
     if (err?.name === 'AbortError' || session !== s || s.runId !== myRunId) return;
     s.processedSvg = null;
+    viewport.clearAfter();
     els.download.hidden = true;
     els.copyBtn.hidden = true;
-    log('err', `Processing failed: ${err.message}`);
+    log('err', `Processing failed: ${toError(err).message}`);
   }
 }
 
@@ -460,26 +550,22 @@ function download() {
 }
 
 function log(level, msg) {
-  els.report.innerHTML = '';
-  const span = document.createElement('span');
-  span.className = level === 'ok' ? 'ok' : level === 'err' ? 'err' : level === 'warn' ? 'warn' : '';
-  span.textContent = msg;
-  els.report.appendChild(span);
+  const cls = level === 'ok' ? 'ok' : level === 'err' ? 'err' : level === 'warn' ? 'warn' : '';
+  els.report.replaceChildren(el('span', { className: cls, textContent: msg }));
 }
 
 function init() {
   for (const s of SAMPLES) {
-    const btn = document.createElement('button');
-    // Explicit aria-label; otherwise the two spans concatenate without a
-    // separator ("Roboto carddeprecated SVG fonts") to screen readers.
-    btn.setAttribute('aria-label', `Load sample: ${s.name} — ${s.hint}`);
-    const nameEl = document.createElement('span');
-    nameEl.className = 'sample-name';
-    nameEl.textContent = s.name;
-    const hintEl = document.createElement('span');
-    hintEl.className = 'sample-hint';
-    hintEl.textContent = s.hint;
-    btn.append(nameEl, hintEl);
+    const btn = el(
+      'button',
+      {
+        // Explicit aria-label; otherwise the two spans concatenate without a
+        // separator ("Roboto carddeprecated SVG fonts") to screen readers.
+        'aria-label': `Load sample: ${s.name} — ${s.hint}`,
+      },
+      el('span', { className: 'sample-name', textContent: s.name }),
+      el('span', { className: 'sample-hint', textContent: s.hint }),
+    );
     btn.addEventListener('click', () => loadSample(s));
     els.samples.appendChild(btn);
   }
@@ -593,8 +679,7 @@ function init() {
       viewport.stepZoom(1 / 1.25);
     } else if (mod && e.key === '0') {
       e.preventDefault();
-      viewport.resetView();
-      viewport.applyTransform();
+      viewport.resetZoom();
     }
   });
 
@@ -625,11 +710,22 @@ function init() {
       if (svgItem.kind === 'file') {
         const file = svgItem.getAsFile();
         if (file) {
-          const content = await file.text();
-          loadPastedSvg(content, file.name || 'pasted.svg');
+          const token = ++loadToken;
+          try {
+            const content = await file.text();
+            if (token !== loadToken) return;
+            loadPastedSvg(content, file.name || 'pasted.svg', token);
+          } catch (err) {
+            if (token !== loadToken) return;
+            reportInputError(`Failed to read pasted SVG: ${toError(err).message}`);
+          }
         }
       } else {
-        svgItem.getAsString((str) => loadPastedSvg(str));
+        const token = ++loadToken;
+        svgItem.getAsString((str) => {
+          if (token !== loadToken) return;
+          loadPastedSvg(str, 'pasted.svg', token);
+        });
       }
     }
   });
@@ -638,14 +734,17 @@ function init() {
   const pasteBtn = $('#paste-btn');
   if (pasteBtn) {
     pasteBtn.addEventListener('click', async () => {
+      const token = ++loadToken;
       try {
         const text = await navigator.clipboard.readText();
+        if (token !== loadToken) return;
         if (!/<svg[\s>]/i.test(text)) {
           showDropzoneError('No SVG found in clipboard. Copy SVG markup first.');
           return;
         }
-        loadPastedSvg(text);
+        loadPastedSvg(text, 'pasted.svg', token);
       } catch {
+        if (token !== loadToken) return;
         showDropzoneError('Clipboard access blocked — press Cmd+V or Ctrl+V to paste.');
       }
     });

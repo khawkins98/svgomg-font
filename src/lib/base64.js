@@ -31,14 +31,32 @@ export function base64ToBytes(b64) {
   return buf;
 }
 
-const encoder = new TextEncoder();
-
 /**
- * Compute exact UTF-8 byte length of a string.
+ * Compute exact UTF-8 byte length of a string without allocating an encoded buffer.
  *
  * @param {string} str
  * @returns {number}
  */
 export function utf8ByteLength(str) {
-  return encoder.encode(str).byteLength;
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+        continue;
+      }
+      // Lone high surrogate encodes as U+FFFD (3 UTF-8 bytes)
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }

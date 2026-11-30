@@ -1,4 +1,4 @@
-import { normalizeStyle, normalizeWeight, faceKey } from './fontUtils.js';
+import { stripCssImportant, normalizeStyle, normalizeWeight, faceKey } from './fontUtils.js';
 
 const GENERIC_FAMILIES = new Set([
   'serif',
@@ -16,8 +16,11 @@ const GENERIC_FAMILIES = new Set([
   'fangsong',
 ]);
 
+const PAIRED_STYLE_RE =
+  /<style\b((?:[^>"'/]|\/(?!\s*>)|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/style>/gi;
+
 const DEPRECATED_FONT_MATCHER =
-  /<!--[\s\S]*?-->|<font(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*\/>|<font(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?>[\s\S]*?<\/font>/gi;
+  /<!--[\s\S]*?-->|<font(?:\s+(?:[^>"'/]|\/(?!\s*>)|"[^"]*"|'[^']*')*)?\s*\/\s*>|<font(?:\s+(?:[^>"'/]|\/(?!\s*>)|"[^"]*"|'[^']*')*)?>[\s\S]*?<\/font>/gi;
 
 const ENTITY_MAP = {
   quot: '"',
@@ -56,13 +59,42 @@ function decodeXmlEntities(str) {
 }
 
 /**
- * Truncate a raw CSS font-family value at any unquoted rule/attribute boundary
- * (`{`, `}`, `;`, `<`, `>`), preserving the RULES.md `{}` guard.
+ * Quote-, escape-, parenthesis-, and brace-aware CSS scanner.
+ * Scans from `start` until a top-level `stopChars` match or end of string,
+ * optionally splitting top-level occurrences of `splitChar` into `chunks`.
+ *
+ * @param {string} text
+ * @param {{
+ *   start?: number,
+ *   splitChar?: string | null,
+ *   stopChars?: string,
+ *   trackParens?: boolean,
+ *   trackBraces?: boolean,
+ *   initialBraceDepth?: number,
+ * }} [opts]
+ * @returns {{chunks: string[] | null, slice: string, stopIndex: number, nextIndex: number, stopChar: string | null}}
  */
-function truncateAtBoundary(raw) {
+export function scanCssTopLevel(text, opts = {}) {
+  const {
+    start = 0,
+    splitChar = null,
+    stopChars = '',
+    trackParens = false,
+    trackBraces = false,
+    initialBraceDepth = 0,
+  } = opts;
+
+  const chunks = splitChar != null ? [] : null;
+  let chunkStart = start;
   let quote = null;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
+  let parenDepth = 0;
+  let braceDepth = initialBraceDepth;
+  let stopChar = null;
+  let stopIndex = text.length;
+  let nextIndex = text.length;
+
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
     if (quote) {
       if (ch === '\\') {
         i++;
@@ -71,13 +103,71 @@ function truncateAtBoundary(raw) {
       if (ch === quote) quote = null;
       continue;
     }
+
     if (ch === '"' || ch === "'") {
       quote = ch;
-    } else if (ch === '{' || ch === '}' || ch === ';' || ch === '<' || ch === '>') {
-      return raw.slice(0, i);
+      continue;
+    }
+
+    if (trackParens) {
+      if (ch === '(') {
+        parenDepth++;
+        continue;
+      }
+      if (ch === ')' && parenDepth > 0) {
+        parenDepth--;
+        continue;
+      }
+    }
+
+    if (parenDepth === 0 && braceDepth === 0) {
+      if (stopChars && stopChars.includes(ch)) {
+        stopChar = ch;
+        stopIndex = i;
+        nextIndex = i + 1;
+        break;
+      }
+      if (splitChar != null && ch === splitChar) {
+        chunks.push(text.slice(chunkStart, i));
+        chunkStart = i + 1;
+        continue;
+      }
+    }
+
+    if (trackBraces) {
+      if (ch === '{') {
+        braceDepth++;
+      } else if (ch === '}' && braceDepth > 0) {
+        braceDepth--;
+        if (braceDepth === 0 && parenDepth === 0 && stopChars && stopChars.includes('}')) {
+          stopChar = '}';
+          stopIndex = i;
+          nextIndex = i + 1;
+          break;
+        }
+      }
     }
   }
-  return raw;
+
+  if (chunks) {
+    chunks.push(text.slice(chunkStart, stopIndex));
+  }
+
+  return {
+    chunks,
+    slice: text.slice(start, stopIndex),
+    stopIndex,
+    nextIndex,
+    stopChar,
+  };
+}
+
+/**
+ * Truncate a raw CSS font-family value at any unquoted rule/attribute boundary
+ * (`{`, `}`, `;`, `<`, `>`), preserving the RULES.md `{}` guard.
+ */
+function truncateAtBoundary(raw) {
+  return scanCssTopLevel(raw, { stopChars: '{};<>' }).slice;
 }
 
 /**
@@ -90,31 +180,12 @@ function truncateAtBoundary(raw) {
 function parseFamilyList(raw) {
   if (!raw) return [];
   const decoded = decodeXmlEntities(String(raw));
-  const bounded = truncateAtBoundary(decoded).replace(/\s*!important\s*$/i, '').trim();
+  const bounded = stripCssImportant(truncateAtBoundary(decoded));
   if (!bounded) return [];
 
-  const parts = [];
-  let start = 0;
-  let quote = null;
-  for (let i = 0; i < bounded.length; i++) {
-    const ch = bounded[i];
-    if (quote) {
-      if (ch === '\\') {
-        i++;
-        continue;
-      }
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === ',') {
-      parts.push(bounded.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(bounded.slice(start));
-
+  const { chunks } = scanCssTopLevel(bounded, { splitChar: ',' });
   const out = [];
-  for (const part of parts) {
+  for (const part of chunks) {
     let clean = part.trim();
     if (
       (clean.startsWith('"') && clean.endsWith('"') && clean.length >= 2) ||
@@ -134,33 +205,7 @@ function parseFamilyList(raw) {
  */
 function parseCssDeclarations(blockText) {
   const decls = {};
-  const chunks = [];
-  let start = 0;
-  let quote = null;
-  let parenDepth = 0;
-
-  for (let i = 0; i < blockText.length; i++) {
-    const ch = blockText[i];
-    if (quote) {
-      if (ch === '\\') {
-        i++;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '(') {
-      parenDepth++;
-    } else if (ch === ')' && parenDepth > 0) {
-      parenDepth--;
-    } else if (ch === ';' && parenDepth === 0) {
-      chunks.push(blockText.slice(start, i));
-      start = i + 1;
-    }
-  }
-  chunks.push(blockText.slice(start));
+  const { chunks } = scanCssTopLevel(blockText, { splitChar: ';', trackParens: true });
 
   for (const chunk of chunks) {
     const colon = chunk.indexOf(':');
@@ -176,7 +221,7 @@ function parseCssDeclarations(blockText) {
  * Parse a CSS `font` shorthand declaration if `font-family` isn't explicitly given.
  */
 function parseFontShorthand(raw) {
-  const cleaned = String(raw ?? '').replace(/\s*!important\s*$/i, '').trim();
+  const cleaned = stripCssImportant(raw);
   const sizeMatch = cleaned.match(
     /^(.*?)\b\d+(?:\.\d+)?(?:px|pt|pc|em|rem|ex|ch|vw|vh|vmin|vmax|%)(?:\s*\/\s*[^\s]+)?\s+(.+)$/i,
   );
@@ -230,90 +275,69 @@ function getFontSpecFromDecls(decls) {
  * Parse CSS rules from a `<style>` text block, separating `@font-face` rules
  * from normal selector rules and unwrapping `@media`/`@supports` blocks.
  */
-function parseStyleRules(cssText) {
+function parseStyleRules(cssText, initialOrder = 0) {
   const clean = stripCssComments(cssText);
   const styleRules = [];
   const fontFaceBlocks = [];
 
-  function scan(src, orderOffset = 0) {
+  function scan(src, orderOffset) {
     let i = 0;
     let order = orderOffset;
     while (i < src.length) {
       while (i < src.length && /\s/.test(src[i])) i++;
       if (i >= src.length) break;
 
-      const headerStart = i;
-      let quote = null;
-      while (i < src.length) {
-        const ch = src[i];
-        if (quote) {
-          if (ch === '\\') {
-            i += 2;
-            continue;
-          }
-          if (ch === quote) quote = null;
-        } else if (ch === '"' || ch === "'") {
-          quote = ch;
-        } else if (ch === '{' || ch === ';') {
-          break;
-        }
-        i++;
-      }
-
-      if (i >= src.length) break;
-      if (src[i] === ';') {
-        i++;
+      const header = scanCssTopLevel(src, { start: i, stopChars: '{;' });
+      if (!header.stopChar) break;
+      if (header.stopChar === ';') {
+        i = header.nextIndex;
         continue; // top-level @charset / @import
       }
 
-      const selector = src.slice(headerStart, i).trim();
-      i++; // skip '{'
-      const bodyStart = i;
-      let depth = 1;
-      quote = null;
-      while (i < src.length && depth > 0) {
-        const ch = src[i];
-        if (quote) {
-          if (ch === '\\') {
-            i += 2;
-            continue;
-          }
-          if (ch === quote) quote = null;
-        } else if (ch === '"' || ch === "'") {
-          quote = ch;
-        } else if (ch === '{') {
-          depth++;
-        } else if (ch === '}') {
-          depth--;
-          if (depth === 0) break;
-        }
-        i++;
-      }
-      const body = src.slice(bodyStart, i);
-      if (i < src.length && src[i] === '}') i++;
+      const selector = header.slice.trim();
+      const block = scanCssTopLevel(src, {
+        start: header.nextIndex,
+        stopChars: '}',
+        trackBraces: true,
+        initialBraceDepth: 1,
+      });
+      i = block.nextIndex;
 
       if (/^@font-face\b/i.test(selector)) {
-        fontFaceBlocks.push(body);
+        fontFaceBlocks.push(block.slice);
       } else if (/^@(?:media|supports|layer|document)\b/i.test(selector)) {
-        order = scan(body, order);
+        order = scan(block.slice, order);
       } else if (!selector.startsWith('@')) {
-        styleRules.push({ selector, decls: parseCssDeclarations(body), order: order++ });
+        styleRules.push({ selector, decls: parseCssDeclarations(block.slice), order: order++ });
       }
     }
     return order;
   }
 
-  scan(clean);
-  return { styleRules, fontFaceBlocks };
+  const nextOrder = scan(clean, initialOrder);
+  return { styleRules, fontFaceBlocks, nextOrder };
 }
 
 function extractAllStyleContent(svgNoComments) {
   const blocks = [];
-  for (const m of svgNoComments.matchAll(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi)) {
+  for (const m of svgNoComments.matchAll(PAIRED_STYLE_RE)) {
     const raw = m[2].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
     blocks.push(raw);
   }
   return blocks;
+}
+
+function parseAllStyleBlocks(svgNoComments) {
+  const styleRules = [];
+  const fontFaceBlocks = [];
+  let order = 0;
+  for (const styleBody of extractAllStyleContent(svgNoComments)) {
+    const parsed = parseStyleRules(styleBody, order);
+    styleRules.push(...parsed.styleRules);
+    fontFaceBlocks.push(...parsed.fontFaceBlocks);
+    order = parsed.nextOrder;
+  }
+  return { styleRules, fontFaceBlocks };
 }
 
 function parseTagAttributes(attrStr) {
@@ -329,13 +353,13 @@ function parseTagAttributes(attrStr) {
 function parseOpeningTagSpecs(svgNoComments) {
   const results = [];
   // Skip content inside <style> and <font> blocks when scanning element attributes
-  const stripped = svgNoComments
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
-    .replace(/<font\b[^>]*>[\s\S]*?<\/font>/gi, '');
+  const stripped = stripDeprecatedSvgFonts(svgNoComments.replace(PAIRED_STYLE_RE, ''));
 
-  for (const m of stripped.matchAll(/<([a-zA-Z][\w:-]*)(\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*\/?>/g)) {
+  for (const m of stripped.matchAll(
+    /<([a-zA-Z][\w:-]*)(\s+(?:[^>"'/]|\/(?!\s*>)|"[^"]*"|'[^']*')*)?\s*\/?>/g,
+  )) {
     const tagName = m[1].toLowerCase();
-    if (tagName === 'font-face' || tagName === 'font') continue;
+    if (tagName === 'font-face' || tagName === 'font' || tagName === 'style') continue;
     const attrStr = m[2] ?? '';
     if (!attrStr) continue;
     const attrs = parseTagAttributes(attrStr);
@@ -362,7 +386,9 @@ function parseOpeningTagSpecs(svgNoComments) {
 function selectorSpecificity(sel) {
   const s = sel.trim();
   const ids = (s.match(/#[a-zA-Z_-][\w-]*/g) ?? []).length;
-  const classesAttrs = (s.match(/(?:\.[a-zA-Z_-][\w-]*|\[[^\]]+\]|:[a-zA-Z_-][\w-]*(?:\([^)]*\))?)/g) ?? []).length;
+  const classesAttrs = (
+    s.match(/(?:\.[a-zA-Z_-][\w-]*|\[[^\]]+\]|:[a-zA-Z_-][\w-]*(?:\([^)]*\))?)/g) ?? []
+  ).length;
   const withoutIdsAndClasses = s
     .replace(/#[a-zA-Z_-][\w-]*/g, '')
     .replace(/(?:\.[a-zA-Z_-][\w-]*|\[[^\]]+\]|:[a-zA-Z_-][\w-]*(?:\([^)]*\))?)/g, '')
@@ -383,38 +409,67 @@ export function parseXmlDocSafe(svgText) {
   return doc;
 }
 
+function isContainerOnlyText(el) {
+  for (const n of el.childNodes) {
+    if ((n.nodeType === 3 || n.nodeType === 4) && /\S/.test(n.nodeValue)) {
+      return false;
+    }
+  }
+  return el.querySelector('tspan, textPath') !== null;
+}
+
 /**
- * Resolve inherited CSS/attribute font faces across actual SVG text nodes when
- * DOMParser is available (catches rules like `text { font-family } .title { font-weight: 700 }`).
+ * Resolve inherited CSS/attribute font faces across actual SVG text nodes in `doc`
+ * (catches rules like `text { font-family } .title { font-weight: 700 }`).
  */
-function extractDomTextFaces(svgText, styleRules) {
-  if (typeof DOMParser === 'undefined') return [];
-  const doc = parseXmlDocSafe(svgText);
-  if (doc.querySelector('parsererror') || doc.documentElement?.localName !== 'svg') return [];
+function extractDomTextFacesFromDoc(doc, styleRules) {
+  if (!doc || doc.querySelector('parsererror') || doc.documentElement?.localName !== 'svg') {
+    return null;
+  }
 
   const textEls = doc.querySelectorAll('text, tspan, textPath');
-  if (!textEls.length) return [];
+  if (!textEls.length) return { faces: [], hasTextElements: false };
 
-  // Flatten selector list once
+  // Precompute rule font specs and flatten comma-separated selectors once.
   const selectorEntries = [];
   for (const rule of styleRules) {
-    for (const part of rule.selector.split(',')) {
+    const fontSpec = getFontSpecFromDecls(rule.decls);
+    if (!fontSpec.families.length && !fontSpec.weightExplicit && fontSpec.style == null) {
+      continue;
+    }
+    for (const part of scanCssTopLevel(rule.selector, { splitChar: ',', trackParens: true }).chunks) {
       const sel = part.trim();
       if (!sel || sel.includes(':hover') || sel.includes(':focus')) continue;
       selectorEntries.push({
         sel,
-        spec: selectorSpecificity(sel),
+        specificity: selectorSpecificity(sel),
         order: rule.order,
-        decls: rule.decls,
+        fontSpec,
       });
     }
   }
 
-  function resolveOwnFontProps(el) {
-    let family = null;
-    let weight = null;
-    let weightExplicit = false;
-    let style = null;
+  // Memoize inherited font properties per element instead of re-matching ancestors per node.
+  // Intentional heuristic trade-off: !important weighting and ::pseudo-element specificity
+  // differences are not modeled here.
+  const memo = new Map();
+
+  function resolveInherited(el) {
+    if (!el || el.nodeType !== 1) {
+      return { family: null, weight: 400, weightExplicit: false, style: 'normal', inFont: false };
+    }
+    const cached = memo.get(el);
+    if (cached) return cached;
+
+    const parent = resolveInherited(el.parentElement);
+    const inFont = parent.inFont || el.localName === 'font';
+    if (inFont) {
+      const res = { ...parent, inFont: true };
+      memo.set(el, res);
+      return res;
+    }
+
+    let { family, weight, weightExplicit, style } = parent;
 
     // 1. Presentation attributes (lowest author priority)
     const aFam = el.getAttribute('font-family');
@@ -439,15 +494,15 @@ function extractDomTextFaces(svgText, styleRules) {
         // Ignore invalid/unsupported CSS selector fragments
       }
     }
-    matched.sort((a, b) => a.spec - b.spec || a.order - b.order);
+    matched.sort((a, b) => a.specificity - b.specificity || a.order - b.order);
     for (const m of matched) {
-      const spec = getFontSpecFromDecls(m.decls);
-      if (spec.families.length) family = spec.families[0];
-      if (spec.weightExplicit) {
-        weight = spec.weight;
+      const { fontSpec } = m;
+      if (fontSpec.families.length) family = fontSpec.families[0];
+      if (fontSpec.weightExplicit) {
+        weight = fontSpec.weight;
         weightExplicit = true;
       }
-      if (spec.style != null) style = spec.style;
+      if (fontSpec.style != null) style = fontSpec.style;
     }
 
     // 3. Inline style attribute (highest author priority)
@@ -462,108 +517,159 @@ function extractDomTextFaces(svgText, styleRules) {
       if (spec.style != null) style = spec.style;
     }
 
-    return { family, weight, weightExplicit, style };
+    const res = { family, weight, weightExplicit, style, inFont: false };
+    memo.set(el, res);
+    return res;
   }
 
-  const out = [];
+  const faces = [];
   for (const el of textEls) {
-    if (el.closest('font')) continue;
-    // Build ancestor chain from root down to el
-    const chain = [];
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      chain.unshift(cur);
-      cur = cur.parentElement;
-    }
-
-    let family = null;
-    let weight = 400;
-    let weightExplicit = false;
-    let style = 'normal';
-
-    for (const node of chain) {
-      const own = resolveOwnFontProps(node);
-      if (own.family) family = own.family;
-      if (own.weightExplicit) {
-        weight = own.weight;
-        weightExplicit = true;
-      }
-      if (own.style != null) style = own.style;
-    }
-
-    if (family) {
-      out.push({ family, weight, style, weightExplicit });
+    if (isContainerOnlyText(el)) continue;
+    const resolved = resolveInherited(el);
+    if (!resolved.inFont && resolved.family) {
+      faces.push({
+        family: resolved.family,
+        weight: resolved.weight,
+        style: resolved.style,
+        weightExplicit: resolved.weightExplicit,
+      });
     }
   }
-  return out;
+  return { faces, hasTextElements: true };
+}
+
+function parseViewBoxDims(vbStr) {
+  if (!vbStr) return null;
+  const parts = vbStr.trim().split(/[\s,]+/);
+  if (parts.length !== 4) return null;
+  const w = Number(parts[2]);
+  const h = Number(parts[3]);
+  if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0 && w < 1e5 && h < 1e5) {
+    return { width: w, height: h };
+  }
+  return null;
+}
+
+function parseAttrDims(wStr, hStr) {
+  const wRaw = wStr?.trim() ?? '';
+  const hRaw = hStr?.trim() ?? '';
+  if (wRaw && hRaw && !wRaw.endsWith('%') && !hRaw.endsWith('%')) {
+    const wa = parseFloat(wRaw);
+    const ha = parseFloat(hRaw);
+    if (Number.isFinite(wa) && Number.isFinite(ha) && wa > 0 && ha > 0 && wa < 1e5 && ha < 1e5) {
+      return { width: wa, height: ha };
+    }
+  }
+  return null;
 }
 
 /**
- * Find every distinct non-generic font-family referenced in an SVG.
- * Excludes XML/CSS comments and already-embedded `@font-face` descriptors.
+ * Extract intrinsic SVG width and height from `viewBox` or non-percentage
+ * `width`/`height` attributes. Uses `doc` when provided; otherwise inspects
+ * the first `<svg ...>` start tag without invoking `DOMParser`.
  *
  * @param {string} svgText
- * @returns {string[]}
+ * @param {Document | null} [doc=null]
+ * @returns {{width: number|null, height: number|null}}
  */
-export function extractFontFamilies(svgText) {
-  const noComments = stripXmlComments(svgText);
-  const families = new Set();
+export function extractSvgDimensions(svgText, doc = null) {
+  if (doc) {
+    const svgEl = doc.documentElement;
+    if (!svgEl || svgEl.localName !== 'svg') return { width: null, height: null };
+    const vb = svgEl.viewBox?.baseVal;
+    if (vb?.width > 0 && vb?.height > 0 && vb.width < 1e5 && vb.height < 1e5) {
+      return { width: vb.width, height: vb.height };
+    }
+    return (
+      parseViewBoxDims(svgEl.getAttribute('viewBox')) ??
+      parseAttrDims(svgEl.getAttribute('width'), svgEl.getAttribute('height')) ??
+      { width: null, height: null }
+    );
+  }
 
-  for (const styleBody of extractAllStyleContent(noComments)) {
-    const { styleRules } = parseStyleRules(styleBody);
-    for (const rule of styleRules) {
-      for (const fam of getFamiliesFromDecls(rule.decls)) {
-        families.add(fam);
+  const stripped = String(svgText ?? '').replace(
+    /^(?:\s+|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE\b[^>[\]]*(?:\[[\s\S]*?\][^>]*)?>)+/i,
+    '',
+  );
+  const m = stripped.match(/^<svg(?:\s+((?:[^>"'/]|\/(?!\s*>)|"[^"]*"|'[^']*')*))?\s*\/?>/i);
+  if (!m || !m[1]) return { width: null, height: null };
+
+  const attrs = parseTagAttributes(m[1]);
+  return (
+    parseViewBoxDims(attrs.viewbox) ??
+    parseAttrDims(attrs.width, attrs.height) ??
+    { width: null, height: null }
+  );
+}
+
+/**
+ * Extract Unicode codepoints from text-bearing SVG elements in a parsed `Document`,
+ * plus the Basic Latin baseline (U+0020–U+007E).
+ * Returns `null` if `doc` is invalid or not an `<svg>` root.
+ *
+ * @param {Document | null} doc
+ * @param {boolean} [includeCaseVariants=false]
+ * @returns {Set<number> | null}
+ */
+export function extractUsedCodepointsFromDoc(doc, includeCaseVariants = false) {
+  if (!doc || doc.querySelector('parsererror') || doc.documentElement?.localName !== 'svg') {
+    return null;
+  }
+
+  const chars = new Set();
+  for (const el of doc.querySelectorAll('text, tspan, textPath, title, desc')) {
+    for (const ch of el.textContent) {
+      const cp = ch.codePointAt(0);
+      chars.add(cp);
+      if (includeCaseVariants && cp > 0x7e) {
+        for (const v of ch.toUpperCase()) chars.add(v.codePointAt(0));
+        for (const v of ch.toLowerCase()) chars.add(v.codePointAt(0));
       }
     }
   }
 
-  for (const tagSpec of parseOpeningTagSpecs(noComments)) {
+  // Always keep Basic Latin so the font is usable even if the SVG text
+  // content is dynamically replaced or partially mis-parsed.
+  for (let cp = 0x20; cp <= 0x7e; cp++) chars.add(cp);
+
+  return chars;
+}
+
+function collectFamilies(styleRules, openingTagSpecs) {
+  const families = new Set();
+  for (const rule of styleRules) {
+    for (const fam of getFamiliesFromDecls(rule.decls)) {
+      families.add(fam);
+    }
+  }
+  for (const tagSpec of openingTagSpecs) {
     for (const fam of tagSpec.families) {
       families.add(fam);
     }
   }
-
   return [...families];
 }
 
-/**
- * Extract already-embedded data-URI `@font-face` keys so reprocessing an
- * embedded SVG is idempotent and does not re-fetch/duplicate existing faces.
- *
- * @param {string} svgText
- * @returns {Set<string>}
- */
-export function extractEmbeddedFontFaces(svgText) {
-  const noComments = stripXmlComments(svgText);
+function collectEmbeddedFaces(fontFaceBlocks) {
   const embedded = new Set();
-
-  for (const styleBody of extractAllStyleContent(noComments)) {
-    const { fontFaceBlocks } = parseStyleRules(styleBody);
-    for (const block of fontFaceBlocks) {
-      const decls = parseCssDeclarations(block);
-      if (!decls.src || !/\bdata:/i.test(decls.src)) continue;
-      const families = parseFamilyList(decls['font-family'] ?? '');
-      if (!families.length) continue;
-      const weight = normalizeWeight(decls['font-weight']);
-      const style = normalizeStyle(decls['font-style']);
-      embedded.add(faceKey({ family: families[0], weight, style }));
-    }
+  for (const block of fontFaceBlocks) {
+    const decls = parseCssDeclarations(block);
+    if (!decls.src || !/\bdata:/i.test(decls.src)) continue;
+    const families = parseFamilyList(decls['font-family'] ?? '');
+    if (!families.length) continue;
+    const weight = normalizeWeight(decls['font-weight']);
+    const style = normalizeStyle(decls['font-style']);
+    embedded.add(faceKey({ family: families[0], weight, style }));
   }
   return embedded;
 }
 
-/**
- * Extract every distinct font face with explicit-weight metadata.
- * Primary family only per declaration stack; inherits CSS rules across text nodes.
- *
- * @param {string} svgText
- * @returns {Array<{family: string, weight: number, style: string, weightExplicit: boolean}>}
- */
-export function extractFontFaceSpecs(svgText) {
-  const noComments = stripXmlComments(svgText);
+function collectFaceSpecs({ styleRules, openingTagSpecs, doc }) {
   const faces = new Map();
-  const allStyleRules = [];
+  const domResult = doc ? extractDomTextFacesFromDoc(doc, styleRules) : null;
+  const domFamilies = domResult?.hasTextElements
+    ? new Set(domResult.faces.map((f) => f.family.toLowerCase()))
+    : null;
 
   function add(family, weight, style, weightExplicit) {
     if (!family || isGenericFamily(family)) return;
@@ -576,26 +682,71 @@ export function extractFontFaceSpecs(svgText) {
     }
   }
 
-  for (const styleBody of extractAllStyleContent(noComments)) {
-    const { styleRules } = parseStyleRules(styleBody);
-    allStyleRules.push(...styleRules);
-    for (const rule of styleRules) {
-      const spec = getFontSpecFromDecls(rule.decls);
-      if (spec.families.length) {
-        add(spec.families[0], spec.weight ?? 400, spec.style ?? 'normal', spec.weightExplicit);
-      }
+  if (domResult) {
+    for (const domFace of domResult.faces) {
+      add(domFace.family, domFace.weight, domFace.style, domFace.weightExplicit);
     }
   }
 
-  for (const tagSpec of parseOpeningTagSpecs(noComments)) {
-    add(tagSpec.families[0], tagSpec.weight, tagSpec.style, tagSpec.weightExplicit);
+  // When a valid DOM has text elements, treat DOM-resolved faces as authoritative
+  // for any family observed in rendered text nodes to avoid phantom 400 weights.
+  for (const rule of styleRules) {
+    const spec = getFontSpecFromDecls(rule.decls);
+    if (!spec.families.length) continue;
+    const fam = spec.families[0];
+    if (domFamilies?.has(fam.toLowerCase())) continue;
+    add(fam, spec.weight ?? 400, spec.style ?? 'normal', spec.weightExplicit);
   }
 
-  for (const domFace of extractDomTextFaces(svgText, allStyleRules)) {
-    add(domFace.family, domFace.weight, domFace.style, domFace.weightExplicit);
+  for (const tagSpec of openingTagSpecs) {
+    const fam = tagSpec.families[0];
+    if (domFamilies?.has(fam.toLowerCase())) continue;
+    add(fam, tagSpec.weight, tagSpec.style, tagSpec.weightExplicit);
   }
 
   return [...faces.values()];
+}
+
+/**
+ * Find every distinct non-generic font-family referenced in an SVG.
+ * Excludes XML/CSS comments and already-embedded `@font-face` descriptors.
+ *
+ * @param {string} svgText
+ * @returns {string[]}
+ */
+export function extractFontFamilies(svgText) {
+  const noComments = stripXmlComments(svgText);
+  const { styleRules } = parseAllStyleBlocks(noComments);
+  const openingTagSpecs = parseOpeningTagSpecs(noComments);
+  return collectFamilies(styleRules, openingTagSpecs);
+}
+
+/**
+ * Extract already-embedded data-URI `@font-face` keys so reprocessing an
+ * embedded SVG is idempotent and does not re-fetch/duplicate existing faces.
+ *
+ * @param {string} svgText
+ * @returns {Set<string>}
+ */
+export function extractEmbeddedFontFaces(svgText) {
+  const noComments = stripXmlComments(svgText);
+  const { fontFaceBlocks } = parseAllStyleBlocks(noComments);
+  return collectEmbeddedFaces(fontFaceBlocks);
+}
+
+/**
+ * Extract every distinct font face with explicit-weight metadata.
+ * Primary family only per declaration stack; inherits CSS rules across text nodes.
+ *
+ * @param {string} svgText
+ * @returns {Array<{family: string, weight: number, style: string, weightExplicit: boolean}>}
+ */
+export function extractFontFaceSpecs(svgText) {
+  const noComments = stripXmlComments(svgText);
+  const { styleRules } = parseAllStyleBlocks(noComments);
+  const openingTagSpecs = parseOpeningTagSpecs(noComments);
+  const doc = typeof DOMParser !== 'undefined' ? parseXmlDocSafe(svgText) : null;
+  return collectFaceSpecs({ styleRules, openingTagSpecs, doc });
 }
 
 /**
@@ -634,4 +785,47 @@ export function stripDeprecatedSvgFonts(svgText) {
   return svgText.replace(DEPRECATED_FONT_MATCHER, (match) =>
     match.startsWith('<!--') ? match : '',
   );
+}
+
+/**
+ * Single-pass SVG analysis combining validation, intrinsic dimensions, font families,
+ * resolved face specs, embedded `@font-face` inventory, deprecated `<font>` detection,
+ * and used Unicode codepoints.
+ *
+ * @param {string} svgText
+ * @returns {{
+ *   valid: boolean,
+ *   dimensions: {width: number|null, height: number|null},
+ *   families: string[],
+ *   faceSpecs: Array<{family: string, weight: number, style: string, weightExplicit: boolean}>,
+ *   embeddedFaces: Set<string>,
+ *   hasDeprecatedFonts: boolean,
+ *   codepoints: Set<number> | null,
+ * }}
+ */
+export function analyzeSvg(svgText) {
+  const noComments = stripXmlComments(svgText);
+  const hasDeprecatedFonts = /<font(?=[\s/>])/i.test(noComments);
+  const { styleRules, fontFaceBlocks } = parseAllStyleBlocks(noComments);
+  const openingTagSpecs = parseOpeningTagSpecs(noComments);
+  const doc = typeof DOMParser !== 'undefined' ? parseXmlDocSafe(svgText) : null;
+  const valid =
+    /<svg(?=[\s/>])/i.test(noComments) &&
+    (!doc || (!doc.querySelector('parsererror') && doc.documentElement?.localName === 'svg'));
+  const dimensions = extractSvgDimensions(svgText, doc);
+  const families = collectFamilies(styleRules, openingTagSpecs);
+  const embeddedFaces = collectEmbeddedFaces(fontFaceBlocks);
+  const faceSpecs = collectFaceSpecs({ styleRules, openingTagSpecs, doc });
+  const hasTextTransform = /text-transform|small-caps/i.test(noComments);
+  const codepoints = valid && doc ? extractUsedCodepointsFromDoc(doc, hasTextTransform) : null;
+
+  return {
+    valid,
+    dimensions,
+    families,
+    faceSpecs,
+    embeddedFaces,
+    hasDeprecatedFonts,
+    codepoints,
+  };
 }

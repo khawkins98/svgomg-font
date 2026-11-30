@@ -37,8 +37,50 @@ const FONT_SIGS = {
  */
 const TTC_MAGIC = [0x74, 0x74, 0x63, 0x66];
 
-function stripCssImportant(raw) {
+/**
+ * Strip a trailing `!important` directive and surrounding whitespace from a CSS value.
+ *
+ * @param {string|number|null|undefined} raw
+ * @returns {string}
+ */
+export function stripCssImportant(raw) {
   return String(raw ?? '').replace(/\s*!important\s*$/i, '').trim();
+}
+
+/**
+ * Coerce any thrown or rejected value into an `Error` instance.
+ *
+ * @param {unknown} err
+ * @returns {Error}
+ */
+export const toError = (err) => (err instanceof Error ? err : new Error(String(err)));
+
+/**
+ * Format a human-readable font face label (e.g. `"Inter 700 italic"` or `"Inter Bold"`).
+ *
+ * @param {{family: string, weight?: number, style?: string}} face
+ * @param {{weight?: number, style?: string, friendlyWeight?: boolean, verbatimFamily?: boolean}} [opts]
+ * @returns {string}
+ */
+export function formatFaceLabel(
+  face,
+  {
+    weight = face.weight,
+    style = face.style,
+    friendlyWeight = false,
+    verbatimFamily = false,
+  } = {},
+) {
+  if (verbatimFamily) return face.family;
+  const weightText = friendlyWeight
+    ? weight === 400
+      ? 'Regular'
+      : weight === 700
+        ? 'Bold'
+        : String(weight)
+    : String(weight);
+  const stylePart = style && style !== 'normal' ? ` ${style}` : '';
+  return `${face.family} ${weightText}${stylePart}`;
 }
 
 /**

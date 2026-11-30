@@ -1,9 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import {
+  analyzeSvg,
   extractFontFamilies,
   extractFontFaces,
+  extractFontFaceSpecs,
   extractEmbeddedFontFaces,
+  extractSvgDimensions,
+  extractUsedCodepointsFromDoc,
   hasDeprecatedSvgFonts,
+  parseXmlDocSafe,
+  scanCssTopLevel,
   stripDeprecatedSvgFonts,
 } from './parseSvg.js';
 
@@ -154,6 +160,59 @@ describe('extractFontFaces', () => {
     </svg>`;
     expect(extractFontFaces(svg)).toHaveLength(1);
   });
+
+  it('does not emit a phantom 400 face when CSS font-family is overridden with font-weight on all rendered text', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <style>
+        text { font-family: Lato; }
+        .b { font-weight: 700; }
+      </style>
+      <text class="b">Hi</text>
+    </svg>`;
+    expect(extractFontFaces(svg)).toEqual([
+      { family: 'Lato', weight: 700, style: 'normal' },
+    ]);
+  });
+
+  it('does not emit a phantom 400 face for wrapper <text> with only <tspan> children', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <text font-family="Lato"><tspan font-weight="700">Bold</tspan></text>
+    </svg>`;
+    expect(extractFontFaces(svg)).toEqual([
+      { family: 'Lato', weight: 700, style: 'normal' },
+    ]);
+  });
+
+  it('keeps 400 face for empty <text> without <tspan> and for mixed direct text + <tspan>', () => {
+    const emptyTextSvg = `<svg xmlns="http://www.w3.org/2000/svg"><text font-family="Lato"/></svg>`;
+    expect(extractFontFaces(emptyTextSvg)).toEqual([
+      { family: 'Lato', weight: 400, style: 'normal' },
+    ]);
+
+    const mixedSvg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <text font-family="Lato"><tspan font-weight="700">Bold</tspan> regular</text>
+    </svg>`;
+    const faces = extractFontFaces(mixedSvg);
+    expect(faces).toContainEqual({ family: 'Lato', weight: 400, style: 'normal' });
+    expect(faces).toContainEqual({ family: 'Lato', weight: 700, style: 'normal' });
+    expect(faces).toHaveLength(2);
+  });
+
+  it('handles self-closing <style/> before paired <style> and <font-face> without swallowing markup', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg">
+      <style/>
+      <font-face font-family="LegacyFace"/>
+      <text font-family="KeepTag">Tag</text>
+      <style>.a { font-family: Inter; font-weight: 700; }</style>
+      <text class="a">Hi</text>
+      <font id="f"><glyph/></font>
+    </svg>`;
+    expect(extractFontFamilies(svg)).toEqual(['Inter', 'KeepTag']);
+    const faces = extractFontFaces(svg);
+    expect(faces).toContainEqual({ family: 'Inter', weight: 700, style: 'normal' });
+    expect(faces).toContainEqual({ family: 'KeepTag', weight: 400, style: 'normal' });
+    expect(faces.some((f) => f.family === 'LegacyFace')).toBe(false);
+  });
 });
 
 describe('deprecated <font> block handling', () => {
@@ -195,5 +254,124 @@ describe('deprecated <font> block handling', () => {
     expect(stripDeprecatedSvgFonts(`<svg><font/><text>keep</text></svg>`)).toBe(
       '<svg><text>keep</text></svg>',
     );
+  });
+
+  it('preserves markup between <font-face> and a later <font> block', () => {
+    const svg = `<svg><font-face font-family="X"/><text>keep</text><font id="f"><glyph/></font></svg>`;
+    expect(stripDeprecatedSvgFonts(svg)).toBe(`<svg><font-face font-family="X"/><text>keep</text></svg>`);
+  });
+});
+
+describe('scanCssTopLevel', () => {
+  it('handles quotes, backslash escapes, parentheses, and brace depths', () => {
+    const res = scanCssTopLevel(`"a\\"b,c", 'd,e', f`, { splitChar: ',' });
+    expect(res.chunks).toEqual([`"a\\"b,c"`, ` 'd,e'`, ` f`]);
+
+    const decls = scanCssTopLevel(`src:url(data:font/woff2;base64,AAA=);font-weight:700`, {
+      splitChar: ';',
+      trackParens: true,
+    });
+    expect(decls.chunks).toEqual([`src:url(data:font/woff2;base64,AAA=)`, `font-weight:700`]);
+
+    const block = scanCssTopLevel(`.nested{color:red}}.after{}`, {
+      stopChars: '}',
+      trackBraces: true,
+      initialBraceDepth: 1,
+    });
+    expect(block.slice).toBe(`.nested{color:red}`);
+    expect(block.stopChar).toBe('}');
+  });
+});
+
+describe('extractSvgDimensions', () => {
+  it('parses viewBox and px width/height without DOMParser, ignoring percentages', () => {
+    expect(extractSvgDimensions(`<svg viewBox="0 0 400 220"></svg>`)).toEqual({
+      width: 400,
+      height: 220,
+    });
+    expect(
+      extractSvgDimensions(
+        `<?xml version="1.0"?><!-- lead --><!DOCTYPE svg><svg viewBox="-10, -20, 320, 180"/>`,
+      ),
+    ).toEqual({ width: 320, height: 180 });
+    expect(extractSvgDimensions(`<svg width="200px" height="80px"></svg>`)).toEqual({
+      width: 200,
+      height: 80,
+    });
+    expect(extractSvgDimensions(`<svg width="100%" height="100%"></svg>`)).toEqual({
+      width: null,
+      height: null,
+    });
+    expect(extractSvgDimensions(`<svg width="100" height="50%"></svg>`)).toEqual({
+      width: null,
+      height: null,
+    });
+    expect(extractSvgDimensions(`<html><svg viewBox="0 0 50 50"></svg></html>`)).toEqual({
+      width: null,
+      height: null,
+    });
+  });
+
+  it('extracts dimensions when given a parsed Document', () => {
+    const doc = parseXmlDocSafe(`<svg xmlns="http://www.w3.org/2000/svg" width="150" height="90"/>`);
+    expect(extractSvgDimensions('', doc)).toEqual({ width: 150, height: 90 });
+  });
+});
+
+describe('extractUsedCodepointsFromDoc', () => {
+  it('returns null for invalid or non-SVG documents and includes case variants when requested', () => {
+    expect(extractUsedCodepointsFromDoc(null)).toBeNull();
+    expect(extractUsedCodepointsFromDoc(parseXmlDocSafe('<svg><broken'))).toBeNull();
+    expect(extractUsedCodepointsFromDoc(parseXmlDocSafe('<html><text>é</text></html>'))).toBeNull();
+
+    const doc = parseXmlDocSafe(`<svg xmlns="http://www.w3.org/2000/svg"><text>é</text></svg>`);
+    const base = extractUsedCodepointsFromDoc(doc, false);
+    expect(base.has('é'.codePointAt(0))).toBe(true);
+    expect(base.has('É'.codePointAt(0))).toBe(false);
+
+    const withVariants = extractUsedCodepointsFromDoc(doc, true);
+    expect(withVariants.has('é'.codePointAt(0))).toBe(true);
+    expect(withVariants.has('É'.codePointAt(0))).toBe(true);
+  });
+});
+
+describe('analyzeSvg', () => {
+  it('computes validation, dimensions, families, faceSpecs, embeddedFaces, deprecated fonts, and codepoints', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 120">
+      <style>
+        @font-face { font-family: 'Inter'; font-weight: 400; src: url(data:font/woff2;base64,AAA=); }
+        .h { font-family: 'Inter', Arial, sans-serif; font-weight: 700; text-transform: uppercase; }
+      </style>
+      <font id="old"><glyph/></font>
+      <text class="h">Café</text>
+    </svg>`;
+
+    const info = analyzeSvg(svg);
+    expect(info.valid).toBe(true);
+    expect(info.dimensions).toEqual({ width: 300, height: 120 });
+    expect(info.families).toEqual(['Inter', 'Arial']);
+    expect(info.embeddedFaces).toEqual(new Set(['Inter|400|normal']));
+    expect(info.faceSpecs).toEqual([
+      { family: 'Inter', weight: 700, style: 'normal', weightExplicit: true },
+    ]);
+    expect(info.faceSpecs).toEqual(extractFontFaceSpecs(svg));
+    expect(info.hasDeprecatedFonts).toBe(true);
+    expect(info.codepoints).not.toBeNull();
+    expect(info.codepoints.has('é'.codePointAt(0))).toBe(true);
+    expect(info.codepoints.has('É'.codePointAt(0))).toBe(true);
+  });
+
+  it('handles self-closing <svg/> and flags malformed or non-SVG inputs', () => {
+    const minimal = analyzeSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"/>`);
+    expect(minimal.valid).toBe(true);
+    expect(minimal.dimensions).toEqual({ width: 24, height: 24 });
+
+    const broken = analyzeSvg(`<svg viewBox="0 0 10 10"><text>unclosed`);
+    expect(broken.valid).toBe(false);
+    expect(broken.codepoints).toBeNull();
+
+    const html = analyzeSvg(`<html><body><text>Hi</text></body></html>`);
+    expect(html.valid).toBe(false);
+    expect(html.codepoints).toBeNull();
   });
 });

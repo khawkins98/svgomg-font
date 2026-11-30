@@ -10,7 +10,7 @@ const BASIC_LATIN_COUNT = 0x7e - 0x20 + 1;
  * Basic Latin (`0x20..0x7E`), `'é'` (`0x00E9`), plus `extraGlyphCount` extra
  * mapped glyphs so subsetting measurably shrinks the binary.
  */
-function buildTestTtf(extraGlyphCount = 300) {
+function buildTestTtf(extraGlyphCount = 300, extraTables = []) {
   const cpMap = [];
   let gid = 1;
   for (let cp = 0x20; cp <= 0x7e; cp++) cpMap.push([cp, gid++]);
@@ -157,7 +157,8 @@ function buildTestTtf(extraGlyphCount = 300) {
     ['maxp', maxp],
     ['name', name],
     ['post', post],
-  ];
+    ...extraTables,
+  ].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
   const headerSize = 12 + tables.length * 16;
   let total = headerSize;
@@ -167,13 +168,17 @@ function buildTestTtf(extraGlyphCount = 300) {
     total += (buf.length + 3) & ~3;
   }
 
+  const entrySelector = Math.floor(Math.log2(tables.length));
+  const searchRange = (1 << entrySelector) * 16;
+  const rangeShift = tables.length * 16 - searchRange;
+
   const out = new Uint8Array(total);
   const dv = new DataView(out.buffer);
   dv.setUint32(0, 0x00010000, false);
   dv.setUint16(4, tables.length, false);
-  dv.setUint16(6, 128, false);
-  dv.setUint16(8, 3, false);
-  dv.setUint16(10, tables.length * 16 - 128, false);
+  dv.setUint16(6, searchRange, false);
+  dv.setUint16(8, entrySelector, false);
+  dv.setUint16(10, rangeShift, false);
   for (let i = 0; i < tables.length; i++) {
     const [tag, buf] = tables[i];
     out.set(buf, offsets[i]);
@@ -234,6 +239,13 @@ describe('extractUsedCodepoints', () => {
     expect(extractUsedCodepoints(brokenSvg)).toBeNull();
     expect(extractUsedCodepoints(`<html><body><text>é</text></body></html>`)).toBeNull();
   });
+
+  it('captures uppercase case variants when text-transform: uppercase is present', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><text style="text-transform: uppercase">é</text></svg>`;
+    const cps = extractUsedCodepoints(svg);
+    expect(cps.has('é'.codePointAt(0))).toBe(true);
+    expect(cps.has('É'.codePointAt(0))).toBe(true);
+  });
 });
 
 describe('subsetFontIfPossible', () => {
@@ -259,6 +271,7 @@ describe('subsetFontIfPossible', () => {
     expect(result.bytes).toBeLessThan(rawTtf.length);
     expect(result.mimeType).toBe('font/truetype');
     expect(result.cssFormat).toBe('truetype');
+    expect(result.droppedLayoutTables).toBe(false);
 
     // Re-parse subset output with fontkit to verify standalone web-font tables
     const reparsed = fontkitCreate(
@@ -270,6 +283,8 @@ describe('subsetFontIfPossible', () => {
     expect(reparsed.glyphForCodePoint('A'.codePointAt(0)).id).toBeGreaterThan(0);
     expect(reparsed.glyphForCodePoint('B'.codePointAt(0)).id).toBeGreaterThan(0);
     expect(reparsed.glyphForCodePoint(0x00e9).id).toBeGreaterThan(0);
+    // P1-1: cmap format 4 sentinel (0xFFFF) maps to .notdef glyph 0
+    expect(reparsed.glyphForCodePoint(0xffff).id).toBe(0);
   });
 
   it('retains the original font unchanged for WOFF2, OTF/CFF, and null codepoints', async () => {
@@ -293,5 +308,54 @@ describe('subsetFontIfPossible', () => {
     };
     expect(await subsetFontIfPossible(otfFont, cps)).toBe(otfFont);
     expect(await subsetFontIfPossible(otfFont, null)).toBe(otfFont);
+  });
+
+  it('caches subsetting promises/results in WeakMap for identical fontObj and codepoints Set', async () => {
+    const rawTtf = buildTestTtf(300);
+    const fontObj = {
+      family: 'TestFont',
+      weight: 400,
+      style: 'normal',
+      mimeType: 'font/truetype',
+      cssFormat: 'truetype',
+      base64: bytesToBase64(rawTtf),
+      bytes: rawTtf.length,
+    };
+    const cps = new Set([65, 66]);
+    const firstPromise = subsetFontIfPossible(fontObj, cps);
+    const secondPromise = subsetFontIfPossible(fontObj, cps);
+    expect(secondPromise).toBe(firstPromise);
+
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+    expect(second).toBe(first);
+  });
+
+  it('preserves gasp table and reports droppedLayoutTables when kern/GPOS is present', async () => {
+    const gasp = new Uint8Array([0, 0, 0, 1, 0xff, 0xff, 0, 2]);
+    const kern = new Uint8Array([0, 0, 0, 0]);
+    const rawTtf = buildTestTtf(300, [
+      ['gasp', gasp],
+      ['kern', kern],
+    ]);
+    const fontObj = {
+      family: 'TestFont',
+      weight: 400,
+      style: 'normal',
+      mimeType: 'font/truetype',
+      cssFormat: 'truetype',
+      base64: bytesToBase64(rawTtf),
+      bytes: rawTtf.length,
+    };
+    const cps = new Set([65, 66]);
+    const result = await subsetFontIfPossible(fontObj, cps);
+
+    expect(result).not.toBe(fontObj);
+    expect(result.droppedLayoutTables).toBe(true);
+
+    const reparsed = fontkitCreate(
+      Uint8Array.from(atob(result.base64), (c) => c.charCodeAt(0)),
+    );
+    expect(reparsed.directory.tables.gasp).toBeDefined();
+    expect(reparsed.directory.tables.kern).toBeUndefined();
   });
 });
