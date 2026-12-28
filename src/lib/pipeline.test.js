@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { bytesToBase64 } from './base64.js';
 import { faceKey } from './fontUtils.js';
+import { parseXmlDocSafe } from './parseSvg.js';
 import { runPipeline, finalizeSvgo } from './pipeline.js';
 
 const SAMPLES_DIR = join(process.cwd(), 'public', 'samples');
@@ -128,6 +129,30 @@ describe('runPipeline across bundled samples', () => {
       expect(res.anyMissing).toBe(true);
       expect(res.missingFaces.map((f) => f.weight)).toEqual(expect.arrayContaining([700, 400]));
     }
+  });
+
+  it('keeps Inter text and all three embedded weights through SVGO and re-import', async () => {
+    const svg = readFileSync(join(SAMPLES_DIR, 'inter-headline.svg'), 'utf8');
+    const resolveCdnFace = vi.fn(async (face) => ({ status: 'ok', font: makeStubFont(face) }));
+    const opts = { embed: true, svgo: true, strip: true, subset: false };
+    const optimized = await runPipeline(svg, opts, { resolveCdnFace });
+    expect(optimized.svgoOk).toBe(true);
+
+    const text = (doc) => Array.from(doc.querySelectorAll('text'), (node) => node.textContent);
+    const original = parseXmlDocSafe(svg);
+    const output = parseXmlDocSafe(optimized.svg);
+    expect(output.querySelector('parsererror')).toBeNull();
+    expect(output.documentElement.getAttribute('viewBox')).toBe('0 0 480 220');
+    expect(text(output)).toEqual(text(original));
+    expect(optimized.svg.match(/data:font\/woff2;base64,[A-Za-z0-9+/=]+/g)).toEqual(
+      Array(3).fill(`data:font/woff2;base64,${WOFF2_STUB}`),
+    );
+
+    resolveCdnFace.mockClear();
+    const imported = await runPipeline(optimized.svg, { ...opts, svgo: false }, { resolveCdnFace });
+    expect(resolveCdnFace).not.toHaveBeenCalled();
+    expect(imported.alreadyEmbeddedCount).toBe(3);
+    expect(imported.svg).toBe(optimized.svg);
   });
 
   it('is idempotent when re-processing an already-embedded SVG', async () => {
