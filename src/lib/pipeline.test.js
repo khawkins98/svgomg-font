@@ -133,10 +133,16 @@ describe('runPipeline across bundled samples', () => {
 
   it('keeps Inter text and all three embedded weights through SVGO and re-import', async () => {
     const svg = readFileSync(join(SAMPLES_DIR, 'inter-headline.svg'), 'utf8');
-    const resolveCdnFace = vi.fn(async (face) => ({ status: 'ok', font: makeStubFont(face) }));
+    // Distinct payloads make a swap between weights observable.
+    const payload = (weight) => bytesToBase64(new TextEncoder().encode(`wOF2-${weight}`));
+    const resolveCdnFace = vi.fn(async (face) => ({
+      status: 'ok',
+      font: { ...makeStubFont(face), base64: payload(face.weight) },
+    }));
     const opts = { embed: true, svgo: true, strip: true, subset: false };
     const optimized = await runPipeline(svg, opts, { resolveCdnFace });
     expect(optimized.svgoOk).toBe(true);
+    expect(optimized.svg).not.toBe(optimized.preSvgoSvg);
 
     const text = (doc) => Array.from(doc.querySelectorAll('text'), (node) => node.textContent);
     const original = parseXmlDocSafe(svg);
@@ -144,13 +150,33 @@ describe('runPipeline across bundled samples', () => {
     expect(output.querySelector('parsererror')).toBeNull();
     expect(output.documentElement.getAttribute('viewBox')).toBe('0 0 480 220');
     expect(text(output)).toEqual(text(original));
-    expect(optimized.svg.match(/data:font\/woff2;base64,[A-Za-z0-9+/=]+/g)).toEqual(
-      Array(3).fill(`data:font/woff2;base64,${WOFF2_STUB}`),
-    );
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(Array.from(output.querySelectorAll('style'), (node) => node.textContent).join('\n'));
+    const css = Array.from(sheet.cssRules);
+    // Each text element in this sample has one matching class rule.
+    const weights = Array.from(output.querySelectorAll('text'), (node) => {
+      const match = css.find((rule) => rule.type === CSSRule.STYLE_RULE && node.matches(rule.selectorText));
+      return match?.style.getPropertyValue('font-weight');
+    });
+    expect(weights).toEqual(['600', '700', '700', '400']);
+
+    const rules = css.filter((rule) => rule.type === CSSRule.FONT_FACE_RULE);
+    expect(rules).toHaveLength(3);
+    for (const weight of [400, 600, 700]) {
+      const rule = rules.find(({ style }) => style.getPropertyValue('font-weight') === String(weight));
+      expect(rule, `missing Inter weight ${weight}`).toBeDefined();
+      const src = rule.style.getPropertyValue('src');
+      expect(src.match(/data:font\/woff2;base64,[A-Za-z0-9+/=]+/g)).toEqual([
+        `data:font/woff2;base64,${payload(weight)}`,
+      ]);
+    }
 
     resolveCdnFace.mockClear();
     const imported = await runPipeline(optimized.svg, { ...opts, svgo: false }, { resolveCdnFace });
     expect(resolveCdnFace).not.toHaveBeenCalled();
+    expect(imported.faces.map(({ face }) => faceKey(face)).sort()).toEqual([
+      'Inter|400|normal', 'Inter|600|normal', 'Inter|700|normal',
+    ]);
     expect(imported.alreadyEmbeddedCount).toBe(3);
     expect(imported.svg).toBe(optimized.svg);
   });
